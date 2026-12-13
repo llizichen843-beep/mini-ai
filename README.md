@@ -1,6 +1,6 @@
-# mini-ai# mini-ai：纯 NumPy 从零实现的 AI 工具箱
+# mini-ai：纯 NumPy 从零实现的 AI 工具箱
 
-一个单文件（约 740 行）的 AI 学习项目：**不依赖 PyTorch / TensorFlow，只用 NumPy**，从自动微分开始，一路实现神经网络、卷积网络、Transformer 和强化学习。
+一个 AI 学习项目（原为约 740 行单文件，2026-12-13 起拆分为 `miniai/` 包，`mini_ai.py` 保留为兼容入口）：**不依赖 PyTorch / TensorFlow，只用 NumPy**，从自动微分开始，一路实现神经网络、卷积网络、Transformer 和强化学习。
 
 适合想搞清楚"这些 AI 到底是怎么工作的"的人：每个模块都很短，可以从头读到尾。
 
@@ -81,6 +81,29 @@ python mini_ai.py gpt --text 我的文章.txt --prompt "你好"
 - 内置的数据集（螺旋线、几何图形、CartPole）都很简单，目的是能在几秒到一分钟内看到效果。
 - GPT 默认语料很小，会出现记忆原文的现象（上面已说明）。
 
+## 项目结构
+
+```
+mini_ai.py          兼容入口：原有命令行用法与导入方式不变
+miniai/
+  autograd.py       自动微分引擎（Tensor、卷积、池化）
+  nn.py             Adam、MLP、Dense、LayerNorm
+  tools.py          数据生成、K-Means、终端可视化
+  cnn.py            CNN 图形识别
+  gpt.py            mini-GPT 字符级 Transformer
+  rl.py             CartPole + REINFORCE
+  demos.py          MLP / K-Means 演示与梯度检验
+tests/              自动化测试（unittest，零额外依赖）
+ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
+```
+
+## 测试
+
+```bash
+python -m unittest discover -s tests -v   # 15 个测试：梯度、模型、兼容性
+python mini_ai.py selftest                # 11 项梯度检验
+```
+
 ## 许可证
 
-请按需添加，例如 MIT License。
+MIT License，见 [LICENSE](LICENSE)。
