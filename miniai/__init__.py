@@ -1,0 +1,26 @@
+"""mini-ai：纯 NumPy 从零实现的 AI 工具箱。
+
+模块划分：
+- autograd：自动微分引擎
+- nn：优化器与基础层
+- tools：数据、聚类与可视化
+- cnn / gpt / rl：三个完整模型演示
+- demos：MLP、K-Means 演示与梯度检验
+"""
+from .autograd import Tensor, conv2d, cross_entropy, gelu, max_pool2, param
+from .cnn import CNN, demo_cnn, make_shapes
+from .demos import demo_kmeans, demo_mlp, gradcheck, selftest
+from .gpt import GPT, Block, demo_gpt
+from .nn import Adam, Dense, LayerNorm, MLP, clip_grad
+from .rl import CartPole, demo_rl, render_cartpole, rollout
+from .tools import ascii_map, kmeans, make_spirals, sparkline
+
+__all__ = [
+    "Tensor", "param", "gelu", "cross_entropy", "conv2d", "max_pool2",
+    "Adam", "clip_grad", "MLP", "Dense", "LayerNorm",
+    "make_spirals", "kmeans", "ascii_map", "sparkline",
+    "make_shapes", "CNN", "demo_cnn",
+    "Block", "GPT", "demo_gpt",
+    "CartPole", "rollout", "render_cartpole", "demo_rl",
+    "demo_mlp", "demo_kmeans", "gradcheck", "selftest",
+]
