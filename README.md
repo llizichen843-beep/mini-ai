@@ -32,6 +32,7 @@ python mini_ai.py rl               # 强化学习（约 2 秒）
 python mini_ai.py gpt              # 迷你 GPT（约 1 分钟）
 python mini_ai.py selftest         # 梯度检验
 python mini_ai.py viz              # 训练曲线+决策边界 SVG/HTML 报告 (viz-out/)
+python mini_ai.py weights --out mlp.npz  # 训练小 MLP 并演示权重保存/加载
 python mini_ai.py all --fast       # 快速模式（训练量减半）
 ```
 
@@ -58,6 +59,36 @@ open("report.html", "w").write(html_page("报告", [svg]))
 
 单点/常量序列、未见过的预测类别都做了处理；空序列、NaN、形状不对会明确报错，
 标题与图例文本会做 HTML 转义。
+
+## 模型权重保存/加载（.npz）
+
+`miniai/checkpoint.py` 把模型权重存成带版本与形状校验的 `.npz` 文件，
+覆盖 **MLP / CNN / GPT**，以及可单独使用的 Dense / LayerNorm / Block
+（RL 的策略网络是 MLP，可直接存；CartPole 是物理仿真、无可学习权重，
+kmeans 是函数而非模型类，不在覆盖内）。
+
+```python
+from miniai import MLP, save_weights, load_weights, load_model, inspect_weights
+
+save_weights(model, "mlp.npz")        # 路径原样使用，不自动加 .npz 后缀
+restored = load_model("mlp.npz")      # 按文件 config 新建实例并加载
+load_weights(other_model, "mlp.npz")  # 加载进已有实例（保留 Tensor 对象，
+                                      # 已绑定的 Adam 继续有效，梯度清零）
+meta = inspect_weights("mlp.npz")     # 只看元数据，不加载
+```
+
+文件内含 JSON 元数据（`format` / `version` / `model_type` / `config` /
+每个参数的 name、shape、dtype 清单）与每个参数一个 float64 数组。
+加载时先全部校验再一次性写入：版本不兼容、模型类型或结构 config
+不匹配（包括不影响形状的 GPT `heads`）、参数缺失/多余/重复、形状或
+dtype 不符、含 NaN/Inf、文件损坏，都会抛 `CheckpointError`
+（`ValueError` 子类）且模型保持原样，不静默错位、不做 dtype 转换。
+float64 经 `.npz` 无损存取，往返后同输入输出逐元素完全相等。
+
+边界：只存权重本身，**不存**优化器状态（Adam 的 m/v/t）、随机数状态
+和训练进度，不能断点续训；GPT 的字符词表映射（stoi/itos）也不在
+文件内，加载后生成文本仍需自己保留同一套映射。当前格式 version=1，
+旧/新版本文件会被明确拒绝而不是猜测兼容。
 
 ## 用自己的文本训练 GPT
 
@@ -119,6 +150,7 @@ miniai/
   rl.py             CartPole + REINFORCE
   demos.py          MLP / K-Means 演示与梯度检验
   viz.py            零依赖 SVG/HTML 可视化（训练曲线、决策边界）
+  checkpoint.py     模型权重保存/加载（.npz，带版本与形状校验）
 tests/              自动化测试（unittest，零额外依赖）
 ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ```
@@ -126,7 +158,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 80 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 107 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 

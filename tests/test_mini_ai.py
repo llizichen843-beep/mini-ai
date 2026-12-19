@@ -125,11 +125,13 @@ class TestCompatibility(unittest.TestCase):
         import mini_ai
 
         for name in ["Tensor", "MLP", "CNN", "GPT", "CartPole", "kmeans", "selftest",
-                     "line_chart_svg", "decision_boundary_svg", "demo_viz"]:
+                     "line_chart_svg", "decision_boundary_svg", "demo_viz",
+                     "save_weights", "load_weights", "load_model",
+                     "inspect_weights", "CheckpointError", "demo_weights"]:
             self.assertTrue(hasattr(mini_ai, name), name)
         self.assertEqual(
             sorted(mini_ai.DEMOS),
-            ["cnn", "gpt", "kmeans", "mlp", "rl", "selftest", "viz"],
+            ["cnn", "gpt", "kmeans", "mlp", "rl", "selftest", "viz", "weights"],
         )
 
 
