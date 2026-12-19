@@ -1,21 +1,32 @@
-"""模型权重保存/加载：带版本与形状校验的 .npz 格式。
+"""模型权重与训练 checkpoint 保存/加载：带版本与形状校验的 .npz 格式。
 
 覆盖 MLP / CNN / GPT 以及可单独使用的 Dense / LayerNorm / Block。
 CartPole 是物理仿真（无可学习权重）、kmeans 是函数而非模型类，
 不在覆盖范围内；RL 的策略网络本身是 MLP，可直接保存。
 
-文件格式（version 1）：
-- ``__meta__``：0 维 Unicode 数组，内容是 JSON 字符串，含
-  format / version / model_type / config，以及每个参数的
-  name / shape / dtype 清单；
-- ``p.<参数名>``：每个参数一个 float64 数组。
+文件格式：
+- version 1（save_weights 写出）：只有权重。``__meta__`` 是 0 维
+  Unicode 数组，内容是 JSON 字符串，含 format / version /
+  model_type / config，以及每个参数的 name / shape / dtype 清单；
+  ``p.<参数名>`` 每参数一个 float64 数组。
+- version 2（save_checkpoint 写出）：权重之外再含训练续训状态——
+  Adam 的 m / v（``o.m.<参数名>`` / ``o.v.<参数名>`` 数组）与
+  t、lr / b1 / b2 / eps，GPT 词表映射（token 列表，顺序即 id），
+  训练步数 step，以及 NumPy Generator 的随机数状态。任一项可为
+  null（保存时未提供），但加载时若调用方要求恢复某项而文件里
+  没有，会明确抛 CheckpointError，绝不假装恢复成功。
+
+旧 version 1 文件可被全部加载函数兼容读取（权重部分）；用
+load_checkpoint 向 v1 文件要求恢复优化器 / 随机数 / 词表则明确
+报错（迁移提示），不静默错位。高于当前支持范围的版本同样拒绝。
 
 加载时先把版本、模型类型、config、参数集合（缺失/多余/重复）、
-每个参数的形状与 dtype 全部校验通过，才一次性写入模型；
-任一不匹配都抛 CheckpointError，模型参数保持原样，
-绝不静默错位、截断或做 dtype 转换。
+每个参数的形状与 dtype、优化器状态与词表全部校验通过，才一次性
+写入模型 / 优化器 / 随机数发生器；任一不匹配都抛
+CheckpointError，目标对象保持原样，不做 dtype 转换。
 """
 import json
+import math
 import os
 import tempfile
 import zipfile
@@ -24,12 +35,21 @@ import numpy as np
 
 from .cnn import CNN
 from .gpt import Block, GPT
-from .nn import Dense, LayerNorm, MLP
+from .nn import Adam, Dense, LayerNorm, MLP
 
 FORMAT_NAME = "mini-ai-weights"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 1          # save_weights 写出的纯权重格式版本
+CHECKPOINT_VERSION = 2      # save_checkpoint 写出的训练 checkpoint 版本
+SUPPORTED_VERSIONS = (1, 2)
 _META_KEY = "__meta__"
 _PARAM_PREFIX = "p."
+_OPT_M_PREFIX = "o.m."
+_OPT_V_PREFIX = "o.v."
+_BASE_META_KEYS = {"format", "version", "model_type", "config", "params"}
+_CHECKPOINT_META_KEYS = {"optimizer", "vocab", "step", "rng_state"}
+_BIT_GENERATORS = {cls.__name__: cls for cls in (
+    np.random.PCG64, np.random.PCG64DXSM, np.random.MT19937,
+    np.random.Philox, np.random.SFC64)}
 
 
 class CheckpointError(ValueError):
@@ -148,13 +168,8 @@ def _build_model(model_type, config):
 # ====================================================================
 # 保存
 # ====================================================================
-def save_weights(model, path):
-    """把模型权重保存到 path（.npz 格式，路径原样使用，不自动加后缀）。
-
-    先写同目录临时文件再原子改名，中途失败不会留下半个文件；
-    父目录不存在时自动创建。参数含 NaN/Inf 时拒绝保存。
-    返回实际写入的路径字符串。
-    """
+def _weight_arrays(model):
+    """校验权重并组装 (named, model_type, config, arrays, manifest)。"""
     named = named_parameters(model)
     model_type, config = _model_type_and_config(model)
     arrays = {}
@@ -169,10 +184,14 @@ def save_weights(model, path):
         arrays[_PARAM_PREFIX + name] = data
         manifest.append({"name": name, "shape": list(data.shape),
                          "dtype": str(data.dtype)})
-    meta = {"format": FORMAT_NAME, "version": FORMAT_VERSION,
-            "model_type": model_type, "config": config, "params": manifest}
-    arrays[_META_KEY] = np.array(json.dumps(meta, ensure_ascii=False))
+    return named, model_type, config, arrays, manifest
 
+
+def _atomic_write_npz(path, arrays):
+    """先写同目录临时文件再原子改名；父目录不存在时自动创建。
+
+    路径原样使用，不自动加 .npz 后缀。返回实际写入的路径字符串。
+    """
     path = os.fspath(path)
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -189,14 +208,234 @@ def save_weights(model, path):
     return path
 
 
+def save_weights(model, path):
+    """把模型权重保存到 path（version 1 纯权重格式）。
+
+    中途失败不会留下半个文件；参数含 NaN/Inf 时拒绝保存。
+    只存权重，不含优化器 / 词表 / 训练进度；需要断点续训用
+    save_checkpoint。返回实际写入的路径字符串。
+    """
+    _, model_type, config, arrays, manifest = _weight_arrays(model)
+    meta = {"format": FORMAT_NAME, "version": FORMAT_VERSION,
+            "model_type": model_type, "config": config, "params": manifest}
+    arrays[_META_KEY] = np.array(json.dumps(meta, ensure_ascii=False))
+    return _atomic_write_npz(path, arrays)
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_vocab(vocab, vocab_size):
+    """校验词表映射并返回 list；顺序即 token id，绝不重排。"""
+    if isinstance(vocab, str) or not isinstance(vocab, (list, tuple)):
+        raise TypeError(
+            f"vocab 应为 token 字符串的 list/tuple（顺序即 id），"
+            f"实际 {type(vocab).__name__}")
+    vocab = list(vocab)
+    if len(vocab) != vocab_size:
+        raise CheckpointError(
+            f"vocab 长度应等于模型词表大小 {vocab_size}，实际 {len(vocab)}")
+    if any(not isinstance(tok, str) or not tok for tok in vocab):
+        raise CheckpointError(f"vocab 每项应为非空字符串，实际 {vocab!r}")
+    if len(set(vocab)) != len(vocab):
+        raise CheckpointError(f"vocab 含重复 token，映射不唯一: {vocab!r}")
+    return vocab
+
+
+def _optimizer_param_names(optimizer, named):
+    """按 Tensor 对象身份把优化器参数映射到参数名。
+
+    优化器参数顺序可以与 named_parameters 不同（GPT 的
+    model.params 顺序就不同），但每个参数必须确实属于该模型、
+    且不重复；否则保存/恢复都会静默错位，直接拒绝。
+    """
+    by_id = {id(tensor): name for name, tensor in named.items()}
+    names = []
+    for tensor in optimizer.p:
+        name = by_id.get(id(tensor))
+        if name is None:
+            raise CheckpointError(
+                "优化器含不属于该模型的参数，无法按名保存/恢复状态")
+        if name in names:
+            raise CheckpointError(f"优化器参数重复: {name}")
+        names.append(name)
+    return names
+
+
+def _check_adam_hyperparams(lr, b1, b2, eps):
+    """与 Adam.__init__ 相同的约束（保存/加载时状态可能已被改坏）。"""
+    for name, value in (("lr", lr), ("b1", b1), ("b2", b2), ("eps", eps)):
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float, np.integer, np.floating)) \
+                or not math.isfinite(float(value)):
+            raise CheckpointError(
+                f"Adam {name} 应为有限数，实际 {value!r}")
+    if lr < 0:
+        raise CheckpointError(f"Adam lr 必须是非负有限数，实际 {lr!r}")
+    if not (0 <= b1 < 1) or not (0 <= b2 < 1):
+        raise CheckpointError(
+            f"Adam b1/b2 必须在 [0, 1) 内，实际 b1={b1!r} b2={b2!r}")
+    if eps <= 0:
+        raise CheckpointError(f"Adam eps 必须是正有限数，实际 {eps!r}")
+
+
+def _check_adam_arrays(names, m_arrays, v_arrays, shapes, t):
+    """校验 m/v 数组集合：形状/dtype/有限性、v>=0、t=0 时必为零。"""
+    for label, arrays in (("m", m_arrays), ("v", v_arrays)):
+        missing = sorted(set(names) - set(arrays))
+        extra = sorted(set(arrays) - set(names))
+        if missing:
+            raise CheckpointError(f"Adam {label} 缺失参数状态: {missing}")
+        if extra:
+            raise CheckpointError(f"Adam {label} 含多余参数状态: {extra}")
+        for name in names:
+            arr = arrays[name]
+            if list(arr.shape) != list(shapes[name]):
+                raise CheckpointError(
+                    f"Adam {label}[{name}] 形状应为 {list(shapes[name])}，"
+                    f"实际 {list(arr.shape)}")
+            if arr.dtype != np.float64:
+                raise CheckpointError(
+                    f"Adam {label}[{name}] dtype 应为 float64，"
+                    f"实际 {arr.dtype}；不做静默转换")
+            if not np.all(np.isfinite(arr)):
+                raise CheckpointError(f"Adam {label}[{name}] 含 NaN/Inf")
+    for name in names:
+        if np.any(v_arrays[name] < 0):
+            raise CheckpointError(
+                f"Adam v[{name}] 含负数（二阶矩估计不可能为负），状态已损坏")
+        if t == 0 and (np.any(m_arrays[name] != 0)
+                       or np.any(v_arrays[name] != 0)):
+            raise CheckpointError(
+                f"Adam t=0 但 m/v[{name}] 非零，状态自相矛盾，拒绝")
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    return value
+
+
+def _validate_rng_state(state):
+    """校验随机数状态 dict 可被对应 BitGenerator 完整接受。
+
+    先在临时 Generator 上试装，再把装载后的状态重新序列化与输入
+    比对：未知字段被静默忽略、数值被截断等情况都会被发现。
+    """
+    if not isinstance(state, dict) \
+            or not isinstance(state.get("bit_generator"), str):
+        raise CheckpointError(f"rng_state 格式错误: {state!r}")
+    cls = _BIT_GENERATORS.get(state["bit_generator"])
+    if cls is None:
+        raise CheckpointError(
+            f"rng_state bit_generator 不受支持: {state['bit_generator']!r}，"
+            f"支持 {sorted(_BIT_GENERATORS)}")
+    scratch = np.random.Generator(cls())
+    try:
+        scratch.bit_generator.state = json.loads(json.dumps(state))
+    except Exception as e:  # numpy 对坏状态抛 ValueError/TypeError/KeyError 等
+        raise CheckpointError(f"rng_state 无法恢复: {e}") from e
+    if _jsonable(scratch.bit_generator.state) != _jsonable(state):
+        raise CheckpointError(
+            "rng_state 含无法完整恢复的字段或数值，拒绝静默忽略")
+    return state
+
+
+def save_checkpoint(model, path, optimizer=None, vocab=None, step=None,
+                    rng=None):
+    """保存训练 checkpoint（version 2），供断点续训。
+
+    optimizer：绑定该模型参数的 Adam（可只覆盖部分参数，但每个
+    参数必须属于该模型且不重复）；保存 m / v / t 与
+    lr / b1 / b2 / eps。vocab：仅 GPT，token 字符串列表，顺序即
+    id（如 sorted(set(corpus))），长度须等于模型词表大小。
+    step：训练步数（非负整数）。rng：训练中抽 batch 用的
+    np.random.Generator，保存其完整状态。未提供的项存为 null；
+    加载时要求恢复 null 项会明确报错。返回写入的路径字符串。
+    """
+    named, model_type, config, arrays, manifest = _weight_arrays(model)
+
+    optimizer_meta = None
+    if optimizer is not None:
+        if not isinstance(optimizer, Adam):
+            raise TypeError(
+                f"optimizer 应为 Adam，实际 {type(optimizer).__name__}")
+        names = _optimizer_param_names(optimizer, named)
+        if len(optimizer.m) != len(names) or len(optimizer.v) != len(names):
+            raise CheckpointError(
+                f"Adam m/v 长度应与参数数 {len(names)} 一致，实际 "
+                f"{len(optimizer.m)}/{len(optimizer.v)}")
+        if not _is_int(optimizer.t) and not isinstance(
+                optimizer.t, np.integer):
+            raise CheckpointError(f"Adam t 应为整数，实际 {optimizer.t!r}")
+        t = int(optimizer.t)
+        if t < 0:
+            raise CheckpointError(f"Adam t 不能为负，实际 {t}")
+        _check_adam_hyperparams(optimizer.lr, optimizer.b1,
+                                optimizer.b2, optimizer.eps)
+        m_arrays = {name: np.asarray(arr)
+                    for name, arr in zip(names, optimizer.m)}
+        v_arrays = {name: np.asarray(arr)
+                    for name, arr in zip(names, optimizer.v)}
+        _check_adam_arrays(names, m_arrays, v_arrays,
+                           {n: named[n].data.shape for n in names}, t)
+        for name in names:
+            arrays[_OPT_M_PREFIX + name] = m_arrays[name]
+            arrays[_OPT_V_PREFIX + name] = v_arrays[name]
+        optimizer_meta = {
+            "type": "Adam", "lr": float(optimizer.lr),
+            "b1": float(optimizer.b1), "b2": float(optimizer.b2),
+            "eps": float(optimizer.eps), "t": t, "params": names}
+
+    vocab_meta = None
+    if vocab is not None:
+        if model_type != "GPT":
+            raise CheckpointError(
+                f"vocab 只适用于 GPT，目标模型是 {model_type}")
+        vocab_meta = _validate_vocab(vocab, config["vocab"])
+
+    if step is not None:
+        if not _is_int(step) and not isinstance(step, np.integer):
+            raise TypeError(f"step 应为非负整数，实际 {step!r}")
+        step = int(step)
+        if step < 0:
+            raise CheckpointError(f"step 不能为负，实际 {step}")
+
+    rng_meta = None
+    if rng is not None:
+        if not isinstance(rng, np.random.Generator):
+            raise TypeError(
+                f"rng 应为 np.random.Generator，实际 {type(rng).__name__}")
+        # 先 JSON 往返再校验，确保写出的状态一定能原样读回恢复
+        rng_meta = _validate_rng_state(
+            json.loads(json.dumps(_jsonable(rng.bit_generator.state))))
+
+    meta = {"format": FORMAT_NAME, "version": CHECKPOINT_VERSION,
+            "model_type": model_type, "config": config, "params": manifest,
+            "optimizer": optimizer_meta, "vocab": vocab_meta,
+            "step": step, "rng_state": rng_meta}
+    arrays[_META_KEY] = np.array(json.dumps(meta, ensure_ascii=False))
+    return _atomic_write_npz(path, arrays)
+
+
 # ====================================================================
 # 读取与校验
 # ====================================================================
 def _read_checkpoint(path):
-    """读文件并校验元数据本身，返回 (meta, {参数名: 数组})。
+    """读文件并校验元数据本身，返回 (meta, 权重数组, Adam m/v 数组)。
 
-    只校验文件内部一致性（版本/清单/形状/dtype/有限性）；
-    与目标模型的匹配在 load_weights 里校验。
+    只校验文件内部一致性（版本/清单/形状/dtype/有限性，以及
+    version 2 的优化器/词表/step/rng_state）；与目标模型的匹配
+    在 load_weights / load_checkpoint 里校验。
     文件不存在时 FileNotFoundError 原样抛出，不伪装成格式错误。
     """
     path = os.fspath(path)
@@ -224,16 +463,28 @@ def _read_checkpoint(path):
             f"权重文件 format 不匹配：期望 {FORMAT_NAME!r}，"
             f"实际 {meta.get('format')!r}")
     version = meta.get("version")
-    if not isinstance(version, int) or isinstance(version, bool):
+    if not _is_int(version):
         raise CheckpointError(f"权重文件 version 应为整数，实际 {version!r}")
-    if version != FORMAT_VERSION:
+    if version not in SUPPORTED_VERSIONS:
         raise CheckpointError(
             f"权重文件版本不兼容：文件 version={version}，"
-            f"当前仅支持 version={FORMAT_VERSION}")
+            f"当前支持 version={SUPPORTED_VERSIONS}")
     if not isinstance(meta.get("model_type"), str) \
             or not isinstance(meta.get("config"), dict) \
             or not isinstance(meta.get("params"), list):
         raise CheckpointError("权重文件元数据缺少 model_type/config/params")
+    allowed_keys = _BASE_META_KEYS | (
+        _CHECKPOINT_META_KEYS if version == CHECKPOINT_VERSION else set())
+    unknown_keys = sorted(set(meta) - allowed_keys)
+    if unknown_keys:
+        raise CheckpointError(
+            f"权重文件元数据含 version={version} 不认识的字段: "
+            f"{unknown_keys}，拒绝静默忽略")
+    if version == CHECKPOINT_VERSION:
+        missing_keys = sorted(_CHECKPOINT_META_KEYS - set(meta))
+        if missing_keys:
+            raise CheckpointError(
+                f"checkpoint 元数据缺少字段: {missing_keys}")
 
     manifest = {}
     for entry in meta["params"]:
@@ -250,10 +501,16 @@ def _read_checkpoint(path):
         manifest[entry["name"]] = entry
 
     arrays = {}
+    opt_arrays = {"m": {}, "v": {}}
     for key, arr in raw.items():
-        if not key.startswith(_PARAM_PREFIX):
+        if key.startswith(_OPT_M_PREFIX):
+            opt_arrays["m"][key[len(_OPT_M_PREFIX):]] = arr
+        elif key.startswith(_OPT_V_PREFIX):
+            opt_arrays["v"][key[len(_OPT_V_PREFIX):]] = arr
+        elif key.startswith(_PARAM_PREFIX):
+            arrays[key[len(_PARAM_PREFIX):]] = arr
+        else:
             raise CheckpointError(f"权重文件含未知条目: {key}")
-        arrays[key[len(_PARAM_PREFIX):]] = arr
     missing = sorted(set(manifest) - set(arrays))
     extra = sorted(set(arrays) - set(manifest))
     if missing:
@@ -276,26 +533,92 @@ def _read_checkpoint(path):
                 "不做静默转换")
         if not np.all(np.isfinite(arr)):
             raise CheckpointError(f"参数 {name} 含 NaN/Inf，拒绝加载")
-    return meta, arrays
+
+    if version == FORMAT_VERSION:
+        if opt_arrays["m"] or opt_arrays["v"]:
+            raise CheckpointError(
+                "version=1 权重文件不应含优化器状态数组，文件已损坏")
+        return meta, arrays, opt_arrays
+
+    _validate_checkpoint_meta(meta, manifest, opt_arrays)
+    return meta, arrays, opt_arrays
+
+
+def _validate_checkpoint_meta(meta, manifest, opt_arrays):
+    """校验 version 2 的 optimizer / vocab / step / rng_state。"""
+    optimizer = meta["optimizer"]
+    if optimizer is None:
+        if opt_arrays["m"] or opt_arrays["v"]:
+            raise CheckpointError(
+                "checkpoint 元数据 optimizer 为 null 却含 m/v 数组，"
+                "文件已损坏")
+    else:
+        if not isinstance(optimizer, dict) or set(optimizer) != {
+                "type", "lr", "b1", "b2", "eps", "t", "params"}:
+            raise CheckpointError(
+                f"checkpoint optimizer 元数据格式错误: {optimizer!r}")
+        if optimizer["type"] != "Adam":
+            raise CheckpointError(
+                f"checkpoint 优化器类型不受支持: {optimizer['type']!r}")
+        _check_adam_hyperparams(optimizer["lr"], optimizer["b1"],
+                                optimizer["b2"], optimizer["eps"])
+        if not _is_int(optimizer["t"]) or optimizer["t"] < 0:
+            raise CheckpointError(
+                f"Adam t 应为非负整数，实际 {optimizer['t']!r}")
+        names = optimizer["params"]
+        if not isinstance(names, list) \
+                or any(not isinstance(n, str) for n in names) \
+                or len(set(names)) != len(names):
+            raise CheckpointError(
+                f"Adam params 应为不重复的参数名列表，实际 {names!r}")
+        unknown = sorted(set(names) - set(manifest))
+        if unknown:
+            raise CheckpointError(
+                f"Adam 状态含模型不存在的参数: {unknown}")
+        _check_adam_arrays(
+            names, opt_arrays["m"], opt_arrays["v"],
+            {n: manifest[n]["shape"] for n in names}, optimizer["t"])
+
+    vocab = meta["vocab"]
+    if vocab is not None:
+        if meta["model_type"] != "GPT":
+            raise CheckpointError(
+                f"checkpoint 含 vocab 但模型类型是 {meta['model_type']}")
+        vocab_size = meta["config"].get("vocab")
+        if not _is_int(vocab_size):
+            raise CheckpointError(
+                f"GPT config vocab 应为整数，实际 {vocab_size!r}")
+        if not isinstance(vocab, list):
+            raise CheckpointError(
+                f"checkpoint vocab 应为 token 列表或 null，实际 {vocab!r}")
+        _validate_vocab(vocab, vocab_size)
+
+    step = meta["step"]
+    if step is not None and (not _is_int(step) or step < 0):
+        raise CheckpointError(f"checkpoint step 应为非负整数或 null，"
+                              f"实际 {step!r}")
+
+    if meta["rng_state"] is not None:
+        _validate_rng_state(meta["rng_state"])
 
 
 def inspect_weights(path):
-    """只读查看权重文件元数据（校验通过后返回其副本），不加载到模型。"""
-    meta, _ = _read_checkpoint(path)
+    """只读查看文件元数据（校验通过后返回其副本），不加载到模型。
+
+    version 1 / 2 均可；version 2 的元数据还含 optimizer /
+    vocab / step / rng_state。
+    """
+    meta, _, _ = _read_checkpoint(path)
     return json.loads(json.dumps(meta))
 
 
-def load_weights(model, path):
-    """把权重加载进已有模型实例，返回该模型。
+inspect_checkpoint = inspect_weights
 
-    全部校验（版本/类型/config/参数集合/形状/dtype）通过后才写入；
-    失败时模型参数与梯度保持原样。写入保留原 Tensor 对象，
-    已绑定这些参数的优化器（如 Adam）继续有效；梯度清零，
-    避免旧梯度与新权重混用。
-    """
+
+def _check_model_match(model, meta, arrays):
+    """校验文件与目标模型匹配（类型/config/参数集合/形状），返回 named。"""
     named = named_parameters(model)
     model_type, config = _model_type_and_config(model)
-    meta, arrays = _read_checkpoint(path)
     if meta["model_type"] != model_type:
         raise CheckpointError(
             f"模型类型不匹配：文件是 {meta['model_type']}，"
@@ -315,36 +638,189 @@ def load_weights(model, path):
             raise CheckpointError(
                 f"参数 {name} 形状不匹配：文件 {list(arrays[name].shape)}，"
                 f"模型 {list(tensor.data.shape)}")
+    return named
+
+
+def _apply_weights(named, arrays):
     for name, tensor in named.items():
         tensor.data[...] = arrays[name]
         tensor.grad = None
+
+
+def load_weights(model, path):
+    """把权重加载进已有模型实例，返回该模型。
+
+    version 1 纯权重与 version 2 checkpoint 均可，只取权重部分
+    （优化器/词表等续训状态不恢复，需要时用 load_checkpoint）。
+    全部校验通过后才写入；失败时模型参数与梯度保持原样。写入
+    保留原 Tensor 对象，已绑定这些参数的优化器继续有效；
+    梯度清零，避免旧梯度与新权重混用。
+    """
+    meta, arrays, _ = _read_checkpoint(path)
+    named = _check_model_match(model, meta, arrays)
+    _apply_weights(named, arrays)
     return model
 
 
 def load_model(path):
-    """按文件 config 新建模型并加载权重，直接返回可用模型。"""
-    meta, _ = _read_checkpoint(path)
+    """按文件 config 新建模型并加载权重，直接返回可用模型。
+
+    只恢复权重；version 2 文件里的优化器/词表/随机数状态需再用
+    load_checkpoint 恢复到绑定该模型的 Adam / Generator 上。
+    """
+    meta, _, _ = _read_checkpoint(path)
     model = _build_model(meta["model_type"], meta["config"])
     return load_weights(model, path)
+
+
+def load_checkpoint(path, model=None, optimizer=None, rng=None, vocab=None):
+    """加载训练 checkpoint，恢复权重与续训状态，返回 info dict。
+
+    model 为 None 时按文件 config 新建（此时 optimizer 必须为
+    None，建好模型后再绑定 Adam 并二次调用本函数恢复优化器）。
+    传入 optimizer / rng 表示要求恢复对应状态：文件里没有该状态
+    （含旧 version 1 纯权重文件）时明确抛 CheckpointError，
+    不假装续训成功。vocab 是调用方期望的词表映射：与文件不一致
+    （包括同长度不同顺序）或文件未存词表时报错，防止 token id
+    静默错位。恢复优化器会覆盖其 m / v / t 与 lr / b1 / b2 / eps
+    为文件中的值；想改学习率请在加载后设置。
+
+    全部校验通过后才一次性写入；失败时模型、优化器、rng 均
+    保持原样。info 含 model / optimizer / version / model_type /
+    config / step / vocab（token 列表或 None）/ stoi（映射或
+    None）/ optimizer_restored / rng_restored，以及文件中的
+    optimizer_state / rng_state 摘要（未要求恢复时也可自行处理）。
+    """
+    meta, arrays, opt_arrays = _read_checkpoint(path)
+    if model is None:
+        if optimizer is not None:
+            raise CheckpointError(
+                "model 为 None 时无法恢复优化器：优化器参数必须属于"
+                "目标模型，请先建模型并绑定 Adam 再加载")
+        model = _build_model(meta["model_type"], meta["config"])
+    named = _check_model_match(model, meta, arrays)
+
+    file_optimizer = meta.get("optimizer")
+    optimizer_names = None
+    if optimizer is not None:
+        if not isinstance(optimizer, Adam):
+            raise TypeError(
+                f"optimizer 应为 Adam，实际 {type(optimizer).__name__}")
+        if file_optimizer is None:
+            raise CheckpointError(
+                f"文件 version={meta['version']} 未保存优化器状态，"
+                "无法恢复 Adam 续训；只加载权重请用 load_weights，"
+                "或用 save_checkpoint 重新保存带优化器状态的 checkpoint")
+        optimizer_names = _optimizer_param_names(optimizer, named)
+        if set(optimizer_names) != set(file_optimizer["params"]):
+            raise CheckpointError(
+                f"优化器参数集合与文件不一致：文件 "
+                f"{sorted(file_optimizer['params'])}，目标优化器 "
+                f"{sorted(optimizer_names)}，拒绝部分恢复造成错位")
+        if len(optimizer.m) != len(optimizer_names) \
+                or len(optimizer.v) != len(optimizer_names):
+            raise CheckpointError(
+                "目标 Adam 的 m/v 长度与参数数不一致，状态已损坏")
+
+    file_rng_state = meta.get("rng_state")
+    if rng is not None:
+        if not isinstance(rng, np.random.Generator):
+            raise TypeError(
+                f"rng 应为 np.random.Generator，实际 {type(rng).__name__}")
+        if file_rng_state is None:
+            raise CheckpointError(
+                f"文件 version={meta['version']} 未保存随机数状态，"
+                "无法恢复 rng；或用 save_checkpoint(..., rng=...) "
+                "重新保存")
+        if type(rng.bit_generator).__name__ != file_rng_state["bit_generator"]:
+            raise CheckpointError(
+                f"rng BitGenerator 不匹配：文件是 "
+                f"{file_rng_state['bit_generator']}，目标是 "
+                f"{type(rng.bit_generator).__name__}")
+
+    file_vocab = meta.get("vocab")
+    if vocab is not None:
+        if meta["model_type"] != "GPT":
+            raise CheckpointError(
+                f"vocab 只适用于 GPT，文件模型类型是 {meta['model_type']}")
+        expected = _validate_vocab(vocab, meta["config"]["vocab"])
+        if file_vocab is None:
+            raise CheckpointError(
+                f"文件 version={meta['version']} 未保存词表映射，"
+                "无法核对 vocab；或用 save_checkpoint(..., vocab=...) "
+                "重新保存")
+        if expected != file_vocab:
+            raise CheckpointError(
+                "词表映射与文件不一致（顺序即 token id），拒绝加载"
+                "造成 id 错位")
+
+    # 全部校验通过，一次性写入
+    _apply_weights(named, arrays)
+    if optimizer is not None:
+        optimizer.m = [opt_arrays["m"][name].copy()
+                       for name in optimizer_names]
+        optimizer.v = [opt_arrays["v"][name].copy()
+                       for name in optimizer_names]
+        optimizer.t = file_optimizer["t"]
+        optimizer.lr = float(file_optimizer["lr"])
+        optimizer.b1 = float(file_optimizer["b1"])
+        optimizer.b2 = float(file_optimizer["b2"])
+        optimizer.eps = float(file_optimizer["eps"])
+    if rng is not None:
+        rng.bit_generator.state = json.loads(json.dumps(file_rng_state))
+
+    return {
+        "model": model,
+        "optimizer": optimizer,
+        "version": meta["version"],
+        "model_type": meta["model_type"],
+        "config": json.loads(json.dumps(meta["config"])),
+        "step": meta.get("step"),
+        "vocab": list(file_vocab) if file_vocab is not None else None,
+        "stoi": ({tok: i for i, tok in enumerate(file_vocab)}
+                 if file_vocab is not None else None),
+        "optimizer_restored": optimizer is not None,
+        "rng_restored": rng is not None,
+        "optimizer_state": json.loads(json.dumps(file_optimizer)),
+        "rng_state": json.loads(json.dumps(file_rng_state)),
+    }
 
 
 # ====================================================================
 # 演示
 # ====================================================================
 def demo_weights(fast=False, out=None):
-    """训练一个小 MLP → 保存 → 加载到新实例 → 验证输出一致。"""
+    """训练一个小 MLP → 保存/加载权重 → 演示 checkpoint 断点续训。
+
+    续训演示：训练一半存 checkpoint（含 Adam 状态与步数），
+    一边不间断练完，一边加载到新实例继续练，比较最终参数差。
+    """
     from .autograd import cross_entropy
-    from .nn import Adam
     from .tools import make_spirals
+
+    def train(model, opt, epochs):
+        for _ in range(epochs):
+            opt.zero_grad()
+            cross_entropy(model(X), y).backward()
+            opt.step()
 
     out = out or "mlp-weights.npz"
     X, y = make_spirals(300, seed=0)
+    half = 75 if fast else 150
     model = MLP([2, 32, 3], seed=0)
     opt = Adam(model.params, lr=0.05)
-    for _ in range(150 if fast else 300):
-        opt.zero_grad()
-        cross_entropy(model(X), y).backward()
-        opt.step()
+    train(model, opt, half)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = os.path.join(tmp, "mlp-checkpoint.npz")
+        save_checkpoint(model, ckpt, optimizer=opt, step=half)
+        train(model, opt, half)  # 不间断练完
+        resumed = MLP([2, 32, 3], seed=99)
+        resumed_opt = Adam(resumed.params, lr=0.001)  # 超参会被文件覆盖
+        info = load_checkpoint(ckpt, model=resumed, optimizer=resumed_opt)
+        train(resumed, resumed_opt, half)  # 断点续训
+    resume_diff = max(
+        float(np.abs(a.data - b.data).max())
+        for a, b in zip(model.params, resumed.params))
     acc = (model.predict(X) == y).mean()
     save_weights(model, out)
     restored = load_model(out)
@@ -357,4 +833,7 @@ def demo_weights(fast=False, out=None):
     print(f"文件元数据: format={meta['format']} version={meta['version']} "
           f"model_type={meta['model_type']} config={meta['config']} "
           f"参数 {len(meta['params'])} 个")
+    print(f"断点续训: 第 {info['step']} 步存 checkpoint (Adam t="
+          f"{info['optimizer_state']['t']})，恢复后继续训练与不间断"
+          f"训练的最终参数最大差 {resume_diff:.3g}（应为 0）")
     return out

@@ -85,10 +85,28 @@ dtype 不符、含 NaN/Inf、文件损坏，都会抛 `CheckpointError`
 （`ValueError` 子类）且模型保持原样，不静默错位、不做 dtype 转换。
 float64 经 `.npz` 无损存取，往返后同输入输出逐元素完全相等。
 
-边界：只存权重本身，**不存**优化器状态（Adam 的 m/v/t）、随机数状态
-和训练进度，不能断点续训；GPT 的字符词表映射（stoi/itos）也不在
-文件内，加载后生成文本仍需自己保留同一套映射。当前格式 version=1，
-旧/新版本文件会被明确拒绝而不是猜测兼容。
+需要断点续训时用训练 checkpoint（version 2），在权重之外保存
+Adam 的 m/v/t 与 lr/b1/b2/eps、GPT 词表映射（token 列表，顺序即
+id）、训练步数和抽 batch 用的随机数状态：
+
+```python
+from miniai import save_checkpoint, load_checkpoint
+
+save_checkpoint(model, "ckpt.npz", optimizer=opt, vocab=chars,
+                step=step, rng=rng)          # vocab 仅 GPT 需要
+info = load_checkpoint("ckpt.npz", model=model, optimizer=opt,
+                       rng=rng, vocab=chars)  # 恢复权重+优化器+随机数
+step, stoi = info["step"], info["stoi"]       # 词表映射随文件回来
+```
+
+确定性种子下，存 checkpoint 后恢复继续训练与不间断训练的最终
+参数逐元素完全相等（有测试验证，含 GPT + 词表 + 随机抽 batch）。
+旧 version 1 纯权重文件仍可兼容加载权重；但向它要求恢复优化器 /
+随机数 / 词表会明确抛 `CheckpointError`（迁移提示），不会假装
+续训成功。优化器参数按名字映射（与模型参数顺序无关），参数集合
+不一致、词表同长度不同顺序、随机数 BitGenerator 不匹配等都会在
+写入前被拦下，模型与优化器保持原样。高于支持范围的版本同样
+明确拒绝，不猜测兼容。
 
 ## 用自己的文本训练 GPT
 
