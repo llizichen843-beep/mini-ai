@@ -31,8 +31,33 @@ python mini_ai.py cnn              # 卷积网络
 python mini_ai.py rl               # 强化学习（约 2 秒）
 python mini_ai.py gpt              # 迷你 GPT（约 1 分钟）
 python mini_ai.py selftest         # 梯度检验
+python mini_ai.py viz              # 训练曲线+决策边界 SVG/HTML 报告 (viz-out/)
 python mini_ai.py all --fast       # 快速模式（训练量减半）
 ```
+
+## 可视化（零依赖 SVG/HTML）
+
+不引入 matplotlib：`miniai/viz.py` 只用标准库 + NumPy 把图渲染成 SVG 字符串，
+浏览器可直接打开，也能嵌入网页。
+
+```bash
+python mini_ai.py viz --out viz-out   # 训练螺旋线 MLP, 写出三份文件
+# viz-out/training-curve.svg    loss/accuracy 双曲线
+# viz-out/decision-boundary.svg 决策区域 + 样本点
+# viz-out/index.html            两图合一的报告页
+```
+
+也可以在自己的代码里用：
+
+```python
+from miniai import line_chart_svg, decision_boundary_svg, html_page
+svg = line_chart_svg({"loss": losses, "accuracy": accs}, title="训练曲线")
+svg = decision_boundary_svg(model.predict, X, y)   # predict 接受 (N,2) 返回标签
+open("report.html", "w").write(html_page("报告", [svg]))
+```
+
+单点/常量序列、未见过的预测类别都做了处理；空序列、NaN、形状不对会明确报错，
+标题与图例文本会做 HTML 转义。
 
 ## 用自己的文本训练 GPT
 
@@ -93,6 +118,7 @@ miniai/
   gpt.py            mini-GPT 字符级 Transformer
   rl.py             CartPole + REINFORCE
   demos.py          MLP / K-Means 演示与梯度检验
+  viz.py            零依赖 SVG/HTML 可视化（训练曲线、决策边界）
 tests/              自动化测试（unittest，零额外依赖）
 ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ```
@@ -100,7 +126,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 68 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 80 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 

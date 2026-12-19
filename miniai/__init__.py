@@ -6,6 +6,7 @@
 - tools：数据、聚类与可视化
 - cnn / gpt / rl：三个完整模型演示
 - demos：MLP、K-Means 演示与梯度检验
+- viz：零依赖 SVG/HTML 可视化（训练曲线、决策边界）
 """
 from .autograd import Tensor, conv2d, cross_entropy, gelu, max_pool2, param
 from .cnn import CNN, demo_cnn, make_shapes
@@ -14,6 +15,7 @@ from .gpt import GPT, Block, demo_gpt
 from .nn import Adam, Dense, LayerNorm, MLP, clip_grad
 from .rl import CartPole, demo_rl, render_cartpole, rollout
 from .tools import ascii_map, kmeans, make_spirals, sparkline
+from .viz import decision_boundary_svg, demo_viz, html_page, line_chart_svg
 
 __all__ = [
     "Tensor", "param", "gelu", "cross_entropy", "conv2d", "max_pool2",
@@ -23,4 +25,5 @@ __all__ = [
     "Block", "GPT", "demo_gpt",
     "CartPole", "rollout", "render_cartpole", "demo_rl",
     "demo_mlp", "demo_kmeans", "gradcheck", "selftest",
+    "line_chart_svg", "decision_boundary_svg", "html_page", "demo_viz",
 ]
