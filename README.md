@@ -100,8 +100,8 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 15 个测试：梯度、模型、兼容性
-python mini_ai.py selftest                # 11 项梯度检验
+python -m unittest discover -s tests -v   # 68 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/CLI）+ 兼容性
+python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 
 ## 许可证

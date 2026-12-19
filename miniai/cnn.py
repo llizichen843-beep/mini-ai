@@ -14,6 +14,10 @@ SHAPE_NAMES = ["圆环", "方框", "十字", "叉号"]
 
 
 def make_shapes(n, size=12, noise=0.15, seed=0):
+    if n < 1 or size < 1:
+        raise ValueError(f"n 与 size 必须是正整数, 实际 n={n!r} size={size!r}")
+    if not np.isfinite(noise) or noise < 0:
+        raise ValueError(f"noise 必须是非负有限数, 实际 {noise!r}")
     rng = np.random.default_rng(seed)
     X = np.zeros((n, 1, size, size))
     y = rng.integers(0, 4, n)
@@ -35,16 +39,27 @@ def make_shapes(n, size=12, noise=0.15, seed=0):
 
 
 class CNN:
-    """Conv(1→8) → ReLU → Pool → Conv(8→16) → ReLU → Pool → MLP(144→32→4)"""
+    """Conv(1→8) → ReLU → Pool → Conv(8→16) → ReLU → Pool → MLP(→32→4)
 
-    def __init__(self, seed=0):
+    输入必须是 (N,1,size,size); size 默认 12, 两次池化后边长为 size//4.
+    """
+
+    def __init__(self, seed=0, size=12):
+        if size < 4:
+            raise ValueError(f"CNN size 至少为 4 (两次池化), 实际 {size!r}")
+        self.size = size
         rng = np.random.default_rng(seed)
         self.c1 = (param(rng.normal(0, math.sqrt(2 / 9), (8, 1, 3, 3))), param(np.zeros(8)))
         self.c2 = (param(rng.normal(0, math.sqrt(2 / 72), (16, 8, 3, 3))), param(np.zeros(16)))
-        self.head = MLP([16 * 3 * 3, 32, 4], seed=seed)
+        side = size // 4
+        self.head = MLP([16 * side * side, 32, 4], seed=seed)
         self.params = [*self.c1, *self.c2, *self.head.params]
 
     def __call__(self, x):
+        shape = x.data.shape if hasattr(x, "data") else np.shape(x)
+        if len(shape) != 4 or shape[1:] != (1, self.size, self.size):
+            raise ValueError(
+                f"CNN 期望输入 (N,1,{self.size},{self.size}), 实际 {shape}")
         h = max_pool2(conv2d(x, *self.c1).relu())
         h = max_pool2(conv2d(h, *self.c2).relu())
         return self.head(h.reshape(h.data.shape[0], -1))

@@ -15,6 +15,7 @@
 依赖: pip install numpy   (需要 numpy >= 1.20)
 """
 import argparse
+import sys
 import time
 
 from miniai import *  # noqa: F401,F403 - 兼容旧的单文件导入方式
@@ -38,14 +39,21 @@ def main():
     ap.add_argument("--text", help="gpt 演示: 用自己的 UTF-8 文本文件训练 (中英文都行)")
     ap.add_argument("--prompt", help="gpt 演示: 生成时的开头文字")
     args = ap.parse_args()
-    names = ["mlp", "kmeans", "cnn", "rl", "gpt"] if "all" in args.demos else args.demos
+    # "all" 原地展开, 这样 `all selftest` 也会真的跑 selftest (旧实现会吞掉它)
+    names = []
+    for n in args.demos:
+        names.extend(["mlp", "kmeans", "cnn", "rl", "gpt"] if n == "all" else [n])
     for n in names:
         if n not in DEMOS:
             ap.error(f"未知演示 {n!r}, 可选: {', '.join(DEMOS)}, all")
+    if (args.text or args.prompt) and "gpt" not in names:
+        ap.error("--text/--prompt 只对 gpt 演示有效")
     for n in names:
         t0 = time.time()
-        DEMOS[n](args.fast, **({'text': args.text, 'prompt': args.prompt} if n == 'gpt' else {}))
+        result = DEMOS[n](args.fast, **({'text': args.text, 'prompt': args.prompt} if n == 'gpt' else {}))
         print(f"[{n} 用时 {time.time() - t0:.1f}s]\n")
+        if result is False:  # selftest 失败必须让退出码非零, 不能假装成功
+            sys.exit(1)
 
 
 if __name__ == "__main__":

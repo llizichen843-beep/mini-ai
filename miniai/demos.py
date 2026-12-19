@@ -14,7 +14,7 @@ def demo_mlp(fast=False):
     X, y = make_spirals()
     model = MLP([2, 64, 64, 3])
     opt = Adam(model.params, lr=0.02)
-    for epoch in range(1, 301):
+    for epoch in range(1, (150 if fast else 300) + 1):  # --fast 训练量减半
         opt.zero_grad()
         loss = cross_entropy(model(X), y)
         loss.backward()
@@ -52,7 +52,8 @@ def gradcheck(name, f, *shapes, seed=0):
             fm = (f(*xs).data * proj).sum()
             x.data[i] = old
             num[i] = (fp - fm) / 2e-6
-        worst = max(worst, float(np.abs(x.grad - num).max()))
+        grad = np.zeros_like(x.data) if x.grad is None else x.grad
+        worst = max(worst, float(np.abs(grad - num).max()))
     print(f"  {'通过' if worst < 1e-5 else '失败'}  {name:<28s} 最大误差 {worst:.1e}")
     return worst < 1e-5
 
@@ -76,3 +77,4 @@ def selftest(fast=False):
         gradcheck("带权重交叉熵 (策略梯度)", lambda a: cross_entropy(a, np.array([1, 0, 3, 2]), weights=np.array([0.5, -1.2, 2.0, 0.3])), (4, 5)),
     ]
     print("全部通过" if all(ok) else "有失败项!")
+    return all(ok)
