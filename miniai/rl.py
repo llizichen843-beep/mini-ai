@@ -15,13 +15,20 @@ class CartPole:
     """倒立摆: 小车左右推, 让杆子不倒. 动力学与 OpenAI Gym 的 CartPole-v1 一致."""
 
     def __init__(self, seed=0, max_steps=200):
+        if max_steps < 1:
+            raise ValueError(f"max_steps 必须是正整数, 实际 {max_steps!r}")
         self.rng, self.max_steps = np.random.default_rng(seed), max_steps
+        self.s, self.t = None, 0
 
     def reset(self):
         self.s, self.t = self.rng.uniform(-0.05, 0.05, 4), 0
         return self.s.copy()
 
     def step(self, action):
+        if self.s is None:
+            raise RuntimeError("CartPole.step() 之前必须先调用 reset()")
+        if action not in (0, 1):
+            raise ValueError(f"action 只能是 0 或 1, 实际 {action!r}")
         x, xd, th, thd = self.s
         force = 10.0 if action == 1 else -10.0
         c, sn = math.cos(th), math.sin(th)
@@ -51,6 +58,8 @@ def rollout(env, policy, rng, greedy=False):
 
 
 def render_cartpole(s, width=49):
+    if width < 1:
+        raise ValueError(f"width 必须是正整数, 实际 {width!r}")
     pos = int(np.clip((s[0] + 2.4) / 4.8, 0, 1) * (width - 1))
     pole = "|" if abs(s[2]) < 0.02 else ("/" if s[2] > 0 else "\\")
     top, bot = [" "] * width, ["─"] * width

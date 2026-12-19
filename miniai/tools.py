@@ -6,6 +6,10 @@ import numpy as np
 # 工具: 数据 / 聚类 / 终端可视化
 # ====================================================================
 def make_spirals(n=100, k=3, noise=0.2, seed=0):
+    if n < 1 or k < 1:
+        raise ValueError(f"n 与 k 必须是正整数, 实际 n={n!r} k={k!r}")
+    if not np.isfinite(noise) or noise < 0:
+        raise ValueError(f"noise 必须是非负有限数, 实际 {noise!r}")
     rng = np.random.default_rng(seed)
     X, y = [], []
     for c in range(k):
@@ -21,7 +25,9 @@ def _kmeans_once(X, k, iters, seed):
     C = [X[rng.integers(len(X))]]
     for _ in range(k - 1):  # k-means++ 初始化
         d = np.min([((X - c) ** 2).sum(1) for c in C], axis=0)
-        C.append(X[rng.choice(len(X), p=d / d.sum())])
+        # 所有点都与已有中心重合时 d 全为 0: 均匀选点, 避免 p 出现 NaN
+        p = d / d.sum() if d.sum() > 0 else None
+        C.append(X[rng.choice(len(X), p=p)])
     C = np.array(C)
     for _ in range(iters):
         lab = ((X[:, None] - C[None]) ** 2).sum(-1).argmin(1)
@@ -34,6 +40,15 @@ def _kmeans_once(X, k, iters, seed):
 
 def kmeans(X, k, n_init=10, iters=50, seed=0):
     """多次随机初始化, 取总误差(inertia)最小的结果."""
+    X = np.asarray(X, dtype=np.float64)
+    if X.ndim != 2 or len(X) == 0:
+        raise ValueError(f"X 必须是非空二维数组, 实际形状 {X.shape}")
+    if not np.all(np.isfinite(X)):
+        raise ValueError("X 不能包含 NaN 或无穷大")
+    if not 1 <= k <= len(X):
+        raise ValueError(f"k 必须在 [1, {len(X)}] 内, 实际 {k!r}")
+    if n_init < 1 or iters < 1:
+        raise ValueError(f"n_init 与 iters 必须是正整数, 实际 {n_init!r}/{iters!r}")
     best = None
     for s in range(n_init):
         lab, C = _kmeans_once(X, k, iters, seed + s)
@@ -44,6 +59,11 @@ def kmeans(X, k, n_init=10, iters=50, seed=0):
 
 
 def ascii_map(predict, X, y, w=60, h=24):
+    X, y = np.asarray(X, dtype=np.float64), np.asarray(y)
+    if X.ndim != 2 or X.shape[1] != 2 or len(X) == 0 or len(y) != len(X):
+        raise ValueError(f"X 必须是 (N,2) 且与 y 等长非空, 实际 {X.shape} 与 {y.shape}")
+    if w < 1 or h < 1:
+        raise ValueError(f"w 与 h 必须是正整数, 实际 {w!r}/{h!r}")
     sym = "·o+x*#"
     lo, hi = X.min(0) - 0.1, X.max(0) + 0.1
     gx, gy = np.meshgrid(np.linspace(lo[0], hi[0], w), np.linspace(hi[1], lo[1], h))
@@ -52,11 +72,20 @@ def ascii_map(predict, X, y, w=60, h=24):
     for (px, py), c in zip(X, y):
         i = int((hi[1] - py) / (hi[1] - lo[1]) * (h - 1))
         j = int((px - lo[0]) / (hi[0] - lo[0]) * (w - 1))
-        canvas[i][j] = str(c)
+        # 多位数标签会撑破画布宽度: 只用单个字符表示样本点
+        canvas[i][j] = str(c) if 0 <= c <= 9 else sym[int(c) % len(sym)]
     return "\n".join("".join(r) for r in canvas)
 
 
 def sparkline(vals):
+    vals = list(vals)
+    if not vals:
+        return ""
+    if not np.all(np.isfinite(vals)):
+        raise ValueError("sparkline 不能处理 NaN 或无穷大")
     bars = "▁▂▃▄▅▆▇█"
     lo, hi = min(vals), max(vals)
-    return "".join(bars[int((v - lo) / (hi - lo + 1e-12) * 7)] for v in vals)
+    if hi == lo:
+        return bars[0] * len(vals)
+    # 用 round 而非 int 截断, 否则最大值永远差一点到不了最高的 █
+    return "".join(bars[round((v - lo) / (hi - lo) * 7)] for v in vals)

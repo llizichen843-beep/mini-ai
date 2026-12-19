@@ -59,14 +59,31 @@ class Tensor:
         return (-self) + o
 
     def __pow__(self, p):
+        if isinstance(p, Tensor) or not np.isscalar(p):
+            raise TypeError("Tensor 的幂指数必须是标量")
+        if p == 0:  # x**0 恒为 1, 梯度恒为 0 (避免 0 * 0**-1 = nan)
+            return Tensor(np.ones_like(self.data), (self,),
+                          lambda g: self._acc(np.zeros_like(self.data)))
         return Tensor(self.data ** p, (self,),
                       lambda g: self._acc(g * p * self.data ** (p - 1)))
 
+    def __truediv__(self, o):
+        o = o if isinstance(o, Tensor) else Tensor(o)
+        return self * (o ** -1)
+
+    def __rtruediv__(self, o):
+        return Tensor(o) * (self ** -1)
+
     def __matmul__(self, o):  # 支持 (B,T,C) @ (C,O) 这类批量形状
+        o = o if isinstance(o, Tensor) else Tensor(o)
+
         def bw(g):
             self._acc(_unbroadcast(g @ np.swapaxes(o.data, -1, -2), self.data.shape))
             o._acc(_unbroadcast(np.swapaxes(self.data, -1, -2) @ g, o.data.shape))
         return Tensor(self.data @ o.data, (self, o), bw)
+
+    def __rmatmul__(self, o):
+        return Tensor(o) @ self
 
     # ---- 非线性 ----
     def relu(self):
@@ -86,24 +103,43 @@ class Tensor:
         return Tensor(s, (self,), bw)
 
     # ---- 归约 / 形状 ----
+    def _norm_axes(self, axis):
+        if axis is None:
+            return tuple(range(self.data.ndim))
+        axes = (axis,) if isinstance(axis, (int, np.integer)) else tuple(axis)
+        return tuple(a + self.data.ndim if a < 0 else a for a in axes)
+
+    def _expand_reduced(self, g, axis, keepdims):
+        """把归约后的梯度还原成可广播到原始形状的形状."""
+        if keepdims or axis is None:
+            return g
+        shape = list(g.shape)
+        for a in sorted(self._norm_axes(axis)):
+            shape.insert(a, 1)
+        return g.reshape(shape)
+
     def sum(self, axis=None, keepdims=False):
         def bw(g):
-            if axis is not None and not keepdims:
-                g = np.expand_dims(g, axis)
-            self._acc(np.broadcast_to(g, self.data.shape))
+            g = self._expand_reduced(g, axis, keepdims)
+            self._acc(np.broadcast_to(g, self.data.shape).copy())
         return Tensor(self.data.sum(axis=axis, keepdims=keepdims), (self,), bw)
 
     def mean(self, axis=None, keepdims=False):
-        n = self.data.size if axis is None else self.data.shape[axis]
+        n = 1
+        for a in self._norm_axes(axis):
+            n *= self.data.shape[a]
         return self.sum(axis, keepdims) * (1.0 / n)
 
-    def max(self, axis):
-        """沿 axis (可为元组) 取最大值, 梯度回传给最大值位置."""
+    def max(self, axis, keepdims=False):
+        """沿 axis (可为元组) 取最大值, 梯度均分给并列的最大值位置."""
         m = self.data.max(axis=axis, keepdims=True)
         mask = (self.data == m)
         mask = mask / mask.sum(axis=axis, keepdims=True)
-        return Tensor(np.squeeze(m, axis=axis), (self,),
-                      lambda g: self._acc(np.expand_dims(g, axis) * mask))
+        out = m if keepdims else np.squeeze(m, axis=axis)
+
+        def bw(g):
+            self._acc(self._expand_reduced(g, axis, keepdims) * mask)
+        return Tensor(out, (self,), bw)
 
     def reshape(self, *shape):
         old = self.data.shape
@@ -144,6 +180,11 @@ class Tensor:
             seen.add(id(n))
             stack.append((n, True))
             stack.extend((p, False) for p in n.parents if id(p) not in seen)
+        # 中间节点的旧梯度必须清掉, 否则重复 backward 会把旧梯度再传播一遍;
+        # 叶子节点 (参数) 的梯度保留累加, 支持跨图梯度累积.
+        for n in order:
+            if n._bw is not None:
+                n.grad = None
         self.grad = np.ones_like(self.data)
         for n in reversed(order):
             if n._bw is not None and n.grad is not None:
@@ -161,10 +202,21 @@ def gelu(x):
 def cross_entropy(logits, y, weights=None):
     """融合 softmax + 交叉熵, 数值稳定. logits: (N, C), y: (N,) 整数标签.
     weights: 可选的逐样本权重 (强化学习里就是 advantage)."""
+    if logits.data.ndim != 2:
+        raise ValueError(f"logits 必须是二维 (N, C), 实际形状 {logits.data.shape}")
+    y = np.asarray(y)
+    n, classes = logits.data.shape
+    if n == 0:
+        raise ValueError("cross_entropy 不能处理空批次")
+    if y.shape != (n,) or not np.issubdtype(y.dtype, np.integer):
+        raise ValueError(f"标签 y 必须是形状 ({n},) 的整数数组, 实际 {y.shape} {y.dtype}")
+    if y.min() < 0 or y.max() >= classes:
+        raise ValueError(f"标签必须在 [0, {classes}) 内, 实际范围 [{y.min()}, {y.max()}]")
+    w = np.ones(n) if weights is None else np.asarray(weights, dtype=np.float64)
+    if w.shape != (n,):
+        raise ValueError(f"weights 形状必须是 ({n},), 实际 {w.shape}")
     z = logits.data - logits.data.max(axis=1, keepdims=True)
     logp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
-    n = len(y)
-    w = np.ones(n) if weights is None else np.asarray(weights, dtype=np.float64)
     loss = -(logp[np.arange(n), y] * w).mean()
 
     def bw(g):
@@ -175,14 +227,26 @@ def cross_entropy(logits, y, weights=None):
 
 
 def conv2d(x, w, b, pad=1):
-    """二维卷积 (stride=1). x:(N,C,H,W)  w:(F,C,K,K)  b:(F,). 用 im2col 实现."""
+    """二维卷积 (stride=1). x:(N,C,H,W)  w:(F,C,KH,KW)  b:(F,). 用 im2col 实现."""
     x = x if isinstance(x, Tensor) else Tensor(x)
+    w = w if isinstance(w, Tensor) else Tensor(w)
+    b = b if isinstance(b, Tensor) else Tensor(b)
+    if x.data.ndim != 4 or w.data.ndim != 4:
+        raise ValueError(f"x 与 w 必须是四维, 实际 {x.data.shape} 与 {w.data.shape}")
+    if not isinstance(pad, (int, np.integer)) or pad < 0:
+        raise ValueError(f"pad 必须是非负整数, 实际 {pad!r}")
     N, C, H, W = x.data.shape
-    F, _, K, _ = w.data.shape
+    F, WC, KH, KW = w.data.shape
+    if WC != C:
+        raise ValueError(f"卷积核通道数 {WC} 与输入通道数 {C} 不一致")
+    if b.data.shape != (F,):
+        raise ValueError(f"bias 形状必须是 ({F},), 实际 {b.data.shape}")
+    if KH > H + 2 * pad or KW > W + 2 * pad:
+        raise ValueError(f"卷积核 {(KH, KW)} 大于填充后输入 {(H + 2 * pad, W + 2 * pad)}")
     xp = np.pad(x.data, ((0, 0), (0, 0), (pad, pad), (pad, pad)))
-    win = np.lib.stride_tricks.sliding_window_view(xp, (K, K), axis=(2, 3))  # (N,C,OH,OW,K,K)
+    win = np.lib.stride_tricks.sliding_window_view(xp, (KH, KW), axis=(2, 3))  # (N,C,OH,OW,KH,KW)
     OH, OW = win.shape[2], win.shape[3]
-    cols = win.transpose(0, 2, 3, 1, 4, 5).reshape(N * OH * OW, C * K * K)
+    cols = win.transpose(0, 2, 3, 1, 4, 5).reshape(N * OH * OW, C * KH * KW)
     wm = w.data.reshape(F, -1)
     out = (cols @ wm.T).reshape(N, OH, OW, F).transpose(0, 3, 1, 2) + b.data.reshape(1, F, 1, 1)
 
@@ -190,15 +254,21 @@ def conv2d(x, w, b, pad=1):
         gm = g.transpose(0, 2, 3, 1).reshape(-1, F)
         w._acc((gm.T @ cols).reshape(w.data.shape))
         b._acc(g.sum(axis=(0, 2, 3)))
-        dcols = (gm @ wm).reshape(N, OH, OW, C, K, K)
+        dcols = (gm @ wm).reshape(N, OH, OW, C, KH, KW)
         dxp = np.zeros_like(xp)
-        for i in range(K):
-            for j in range(K):
+        for i in range(KH):
+            for j in range(KW):
                 dxp[:, :, i:i + OH, j:j + OW] += dcols[..., i, j].transpose(0, 3, 1, 2)
         x._acc(dxp[:, :, pad:pad + H, pad:pad + W])
     return Tensor(out, (x, w, b), bw)
 
 
 def max_pool2(x):
+    """2x2 最大池化; 奇数边长时裁掉最后一行/列 (与 PyTorch floor 模式一致)."""
+    x = x if isinstance(x, Tensor) else Tensor(x)
+    if x.data.ndim != 4:
+        raise ValueError(f"max_pool2 输入必须是四维 (N,C,H,W), 实际 {x.data.shape}")
     N, C, H, W = x.data.shape
-    return x.reshape(N, C, H // 2, 2, W // 2, 2).max(axis=(3, 5))
+    if H < 2 or W < 2:
+        raise ValueError(f"max_pool2 输入高宽至少为 2, 实际 {(H, W)}")
+    return x[:, :, :H // 2 * 2, :W // 2 * 2].reshape(N, C, H // 2, 2, W // 2, 2).max(axis=(3, 5))

@@ -30,6 +30,8 @@ class Block:
     """Pre-LN Transformer 块: 多头因果自注意力 + 前馈网络, 带残差."""
 
     def __init__(self, d, heads, rng):
+        if heads < 1 or d < 1 or d % heads != 0:
+            raise ValueError(f"d 必须能被 heads 整除, 实际 d={d!r} heads={heads!r}")
         self.h = heads
         self.ln1, self.ln2 = LayerNorm(d), LayerNorm(d)
         self.qkv, self.proj = Dense(d, 3 * d, rng), Dense(d, d, rng)
@@ -52,6 +54,12 @@ class Block:
 
 class GPT:
     def __init__(self, vocab, block=32, d=48, heads=4, layers=2, seed=0):
+        if min(vocab, block, d, heads, layers) < 1:
+            raise ValueError(
+                f"vocab/block/d/heads/layers 必须是正整数, 实际 "
+                f"{vocab!r}/{block!r}/{d!r}/{heads!r}/{layers!r}")
+        if d % heads != 0:
+            raise ValueError(f"d 必须能被 heads 整除, 实际 d={d!r} heads={heads!r}")
         rng = np.random.default_rng(seed)
         self.block, self.vocab = block, vocab
         self.wte = param(rng.normal(0, 0.1, (vocab, d)))     # 词嵌入 (输出层共享权重)
@@ -62,14 +70,31 @@ class GPT:
         self.params = [self.wte, self.wpe, *self.lnf.params] + sum((b.params for b in self.blocks), [])
 
     def __call__(self, idx):                                  # idx: (B,T) 整数
+        idx = np.asarray(idx)
+        if idx.ndim != 2 or not np.issubdtype(idx.dtype, np.integer):
+            raise ValueError(f"idx 必须是二维整数数组 (B,T), 实际 {idx.shape} {idx.dtype}")
         B, T = idx.shape
+        if T < 1 or T > self.block:
+            raise ValueError(f"序列长度 T 必须在 [1, {self.block}] 内, 实际 {T}")
+        if idx.min() < 0 or idx.max() >= self.vocab:
+            raise ValueError(
+                f"token id 必须在 [0, {self.vocab}) 内, 实际 [{idx.min()}, {idx.max()}]")
         x = self.wte[idx] + self.wpe[np.arange(T)]
         for blk in self.blocks:
             x = blk(x, self.mask)
         return self.lnf(x) @ self.wte.transpose()             # (B,T,V)
 
     def generate(self, ids, n, temperature=0.7, seed=0):
-        rng, ids = np.random.default_rng(seed), list(ids)
+        ids = [int(i) for i in ids]
+        if not ids:
+            raise ValueError("generate 需要至少一个起始 token")
+        if n < 0:
+            raise ValueError(f"生成长度 n 不能为负, 实际 {n!r}")
+        if not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError(f"temperature 必须是正有限数, 实际 {temperature!r}")
+        if min(ids) < 0 or max(ids) >= self.vocab:
+            raise ValueError(f"起始 token 必须在 [0, {self.vocab}) 内, 实际 {ids}")
+        rng = np.random.default_rng(seed)
         for _ in range(n):
             logits = self(np.array([ids[-self.block:]])).data[0, -1] / temperature
             p = np.exp(logits - logits.max())
@@ -79,7 +104,11 @@ class GPT:
 
 def demo_gpt(fast=False, text=None, prompt=None):
     print("=== mini-GPT: 字符级 Transformer ===")
-    corpus = open(text, encoding="utf-8").read() if text else CORPUS
+    if text:
+        with open(text, encoding="utf-8") as f:
+            corpus = f.read()
+    else:
+        corpus = CORPUS
     T, B = 32, 16
     if len(corpus) < 4 * T:
         raise SystemExit(f"文本太短 ({len(corpus)} 字符), 至少需要 {4 * T} 字符")
