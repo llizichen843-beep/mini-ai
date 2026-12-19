@@ -124,11 +124,12 @@ class TestCompatibility(unittest.TestCase):
     def test_legacy_single_file_imports(self):
         import mini_ai
 
-        for name in ["Tensor", "MLP", "CNN", "GPT", "CartPole", "kmeans", "selftest"]:
+        for name in ["Tensor", "MLP", "CNN", "GPT", "CartPole", "kmeans", "selftest",
+                     "line_chart_svg", "decision_boundary_svg", "demo_viz"]:
             self.assertTrue(hasattr(mini_ai, name), name)
         self.assertEqual(
             sorted(mini_ai.DEMOS),
-            ["cnn", "gpt", "kmeans", "mlp", "rl", "selftest"],
+            ["cnn", "gpt", "kmeans", "mlp", "rl", "selftest", "viz"],
         )
 
 
