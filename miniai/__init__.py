@@ -7,8 +7,12 @@
 - cnn / gpt / rl：三个完整模型演示
 - demos：MLP、K-Means 演示与梯度检验
 - viz：零依赖 SVG/HTML 可视化（训练曲线、决策边界）
+- checkpoint：模型权重保存/加载（.npz，带版本与形状校验）
 """
 from .autograd import Tensor, conv2d, cross_entropy, gelu, max_pool2, param
+from .checkpoint import (CheckpointError, demo_weights, inspect_weights,
+                         load_model, load_weights, named_parameters,
+                         save_weights)
 from .cnn import CNN, demo_cnn, make_shapes
 from .demos import demo_kmeans, demo_mlp, gradcheck, selftest
 from .gpt import GPT, Block, demo_gpt
@@ -26,4 +30,6 @@ __all__ = [
     "CartPole", "rollout", "render_cartpole", "demo_rl",
     "demo_mlp", "demo_kmeans", "gradcheck", "selftest",
     "line_chart_svg", "decision_boundary_svg", "html_page", "demo_viz",
+    "CheckpointError", "named_parameters", "save_weights", "load_weights",
+    "load_model", "inspect_weights", "demo_weights",
 ]

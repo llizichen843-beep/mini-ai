@@ -10,6 +10,7 @@
   python mini_ai.py cnn rl       # 只运行指定演示 (mlp / kmeans / cnn / rl / gpt)
   python mini_ai.py selftest     # 梯度检验
   python mini_ai.py viz --out viz-out  # 训练曲线/决策边界 SVG+HTML 报告
+  python mini_ai.py weights --out mlp.npz  # 训练小 MLP 并演示权重保存/加载
   python mini_ai.py --fast       # 快速模式 (训练量减半)
   python mini_ai.py gpt --text my.txt --prompt "你好"   # 用自己的文本训练 GPT
 
@@ -21,6 +22,7 @@ import time
 
 from miniai import *  # noqa: F401,F403 - 兼容旧的单文件导入方式
 from miniai import __all__ as _exports
+from miniai.checkpoint import demo_weights
 from miniai.cnn import demo_cnn
 from miniai.demos import demo_kmeans, demo_mlp, selftest
 from miniai.gpt import demo_gpt
@@ -30,17 +32,18 @@ from miniai.viz import demo_viz
 __all__ = list(_exports) + ["DEMOS", "main"]
 
 DEMOS = {"mlp": demo_mlp, "kmeans": demo_kmeans, "cnn": demo_cnn,
-         "rl": demo_rl, "gpt": demo_gpt, "selftest": selftest, "viz": demo_viz}
+         "rl": demo_rl, "gpt": demo_gpt, "selftest": selftest, "viz": demo_viz,
+         "weights": demo_weights}
 
 
 def main():
     ap = argparse.ArgumentParser(description="纯 NumPy 实现的 AI 工具箱")
     ap.add_argument("demos", nargs="*", default=["all"],
-                    help="mlp kmeans cnn rl gpt selftest viz all (默认 all, 不含 viz/selftest)")
+                    help="mlp kmeans cnn rl gpt selftest viz weights all (默认 all, 不含 viz/selftest/weights)")
     ap.add_argument("--fast", action="store_true", help="快速模式")
     ap.add_argument("--text", help="gpt 演示: 用自己的 UTF-8 文本文件训练 (中英文都行)")
     ap.add_argument("--prompt", help="gpt 演示: 生成时的开头文字")
-    ap.add_argument("--out", help="viz 演示: SVG/HTML 输出目录 (默认 viz-out)")
+    ap.add_argument("--out", help="viz 输出目录 (默认 viz-out) / weights 权重文件路径 (默认 mlp-weights.npz)")
     args = ap.parse_args()
     # "all" 原地展开, 这样 `all selftest` 也会真的跑 selftest (旧实现会吞掉它)
     names = []
@@ -51,12 +54,12 @@ def main():
             ap.error(f"未知演示 {n!r}, 可选: {', '.join(DEMOS)}, all")
     if (args.text or args.prompt) and "gpt" not in names:
         ap.error("--text/--prompt 只对 gpt 演示有效")
-    if args.out and "viz" not in names:
-        ap.error("--out 只对 viz 演示有效")
+    if args.out and not ({"viz", "weights"} & set(names)):
+        ap.error("--out 只对 viz/weights 演示有效")
     for n in names:
         t0 = time.time()
         result = DEMOS[n](args.fast, **({'text': args.text, 'prompt': args.prompt} if n == 'gpt'
-                                        else {'out': args.out} if n == 'viz' and args.out else {}))
+                                        else {'out': args.out} if n in ('viz', 'weights') and args.out else {}))
         print(f"[{n} 用时 {time.time() - t0:.1f}s]\n")
         if result is False:  # selftest 失败必须让退出码非零, 不能假装成功
             sys.exit(1)
