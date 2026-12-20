@@ -16,10 +16,12 @@
   python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz  # 训练 400 步并存 checkpoint
   python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
   python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存 ckpt.step000200.npz 等
+  python mini_ai.py gpt --generate-only --resume ckpt.npz --prompt "A neural"  # 仅生成: 加载 checkpoint 只生成, 不训练
 
 依赖: pip install numpy   (需要 numpy >= 1.20)
 """
 import argparse
+import math
 import sys
 import time
 
@@ -48,11 +50,17 @@ def main():
     ap.add_argument("--prompt", help="gpt 演示: 生成时的开头文字")
     ap.add_argument("--out", help="viz 输出目录 (默认 viz-out) / weights 权重文件路径 (默认 mlp-weights.npz)")
     ap.add_argument("--steps", type=int, help="gpt 演示: 本次训练步数 (默认 1000, --fast 时 500)")
-    ap.add_argument("--seed", type=int, help="gpt 演示: 随机种子 (默认 0, 只影响全新训练的初始化与抽 batch)")
+    ap.add_argument("--seed", type=int, help="gpt 演示: 随机种子 (训练默认 0, 只影响全新训练的初始化与抽 batch; --generate-only 未给时恢复 checkpoint 的随机数状态, 给定时用它生成)")
     ap.add_argument("--checkpoint", help="gpt 演示: 训练结束后保存 checkpoint 到该路径 (含 Adam 状态/词表/步数/随机数状态)")
     ap.add_argument("--checkpoint-every", type=int,
                     help="gpt 演示: 训练中每 N 步 (绝对步数) 另存周期 checkpoint 到派生文件 <stem>.step<步数><ext>, 不覆盖已有文件; 须同时给 --checkpoint")
-    ap.add_argument("--resume", help="gpt 演示: 从 checkpoint 恢复并继续训练 --steps 步")
+    ap.add_argument("--resume", help="gpt 演示: 从 checkpoint 恢复并继续训练 --steps 步; --generate-only 时为要加载生成的 checkpoint")
+    ap.add_argument("--generate-only", action="store_true",
+                    help="gpt 演示: 仅生成模式, 须同时给 --resume 加载 checkpoint, 只生成不训练、不写 checkpoint; 与 --steps/--checkpoint/--checkpoint-every/--fast 冲突")
+    ap.add_argument("--gen-tokens", type=int,
+                    help="gpt 演示: 生成字符数 (非负整数, 默认 300)")
+    ap.add_argument("--temperature", type=float,
+                    help="gpt 演示: 生成温度 (正有限数, 默认 0.8)")
     args = ap.parse_args()
     # "all" 原地展开, 这样 `all selftest` 也会真的跑 selftest (旧实现会吞掉它)
     names = []
@@ -65,8 +73,27 @@ def main():
         ap.error("--text/--prompt 只对 gpt 演示有效")
     if (args.steps is not None or args.seed is not None
             or args.checkpoint or args.resume
-            or args.checkpoint_every is not None) and "gpt" not in names:
-        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--resume 只对 gpt 演示有效")
+            or args.checkpoint_every is not None
+            or args.generate_only or args.gen_tokens is not None
+            or args.temperature is not None) and "gpt" not in names:
+        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--resume/--generate-only/--gen-tokens/--temperature 只对 gpt 演示有效")
+    if args.gen_tokens is not None and args.gen_tokens < 0:
+        ap.error(f"--gen-tokens 必须是非负整数, 实际 {args.gen_tokens}")
+    if args.temperature is not None and (
+            not math.isfinite(args.temperature) or args.temperature <= 0):
+        ap.error(f"--temperature 必须是正有限数, 实际 {args.temperature}")
+    if args.generate_only:
+        if not args.resume:
+            ap.error("--generate-only 须同时给 --resume 指定要加载的 checkpoint")
+        conflicts = [name for name, given in
+                     (("--steps", args.steps is not None),
+                      ("--checkpoint", bool(args.checkpoint)),
+                      ("--checkpoint-every",
+                       args.checkpoint_every is not None),
+                      ("--fast", args.fast)) if given]
+        if conflicts:
+            ap.error(f"--generate-only（仅生成, 不训练、不写 checkpoint）"
+                     f"与 {', '.join(conflicts)} 冲突, 请去掉这些参数")
     if args.steps is not None and args.steps < 1:
         ap.error(f"--steps 必须是正整数, 实际 {args.steps}")
     if args.checkpoint_every is not None and args.checkpoint_every < 1:
@@ -82,14 +109,20 @@ def main():
         kwargs = ({'text': args.text, 'prompt': args.prompt,
                    'steps': args.steps, 'checkpoint': args.checkpoint,
                    'checkpoint_every': args.checkpoint_every,
-                   'resume': args.resume, 'seed': args.seed or 0}
+                   'resume': args.resume, 'seed': args.seed,
+                   'generate_only': args.generate_only,
+                   'gen_tokens': (300 if args.gen_tokens is None
+                                  else args.gen_tokens),
+                   'temperature': (0.8 if args.temperature is None
+                                   else args.temperature)}
                   if n == 'gpt'
                   else {'out': args.out} if n in ('viz', 'weights') and args.out else {})
         try:
             result = DEMOS[n](args.fast, **kwargs)
-        except (CheckpointError, OSError) as e:
+        except (CheckpointError, ValueError, OSError) as e:
             # checkpoint 损坏/词表不一致/旧 v1 缺状态/文件不存在/
-            # 周期文件已存在/存档写失败 (磁盘满等 OSError):
+            # 周期文件已存在/存档写失败 (磁盘满等 OSError)/
+            # 仅生成 prompt 含词表外字符等校验错误 (ValueError):
             # 明确报错并以非零退出, 不假装成功, 也不甩 traceback
             print(f"错误: {e}", file=sys.stderr)
             sys.exit(1)

@@ -33,6 +33,7 @@ python mini_ai.py gpt              # 迷你 GPT（约 1 分钟）
 python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz   # 训练 400 步并存 checkpoint
 python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
 python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存周期档案
+python mini_ai.py gpt --generate-only --resume ckpt.npz --prompt "A neural"  # 仅生成，不训练
 python mini_ai.py selftest         # 梯度检验
 python mini_ai.py viz              # 训练曲线+决策边界 SVG/HTML 报告 (viz-out/)
 python mini_ai.py weights --out mlp.npz  # 训练小 MLP 并演示权重保存/加载
@@ -168,6 +169,36 @@ python mini_ai.py gpt --text 我的文章.txt --steps 600 --resume ckpt.npz
   学习率固定为 5e-3，续训时按绝对步数重新计算，不沿用文件里
   保存的 lr 值。
 
+## GPT 仅生成（--generate-only）
+
+```bash
+# 加载 checkpoint 只生成文本：不训练、不更新参数、不写新 checkpoint
+python mini_ai.py gpt --generate-only --resume ckpt.npz --prompt "A neural"
+python mini_ai.py gpt --generate-only --resume ckpt.npz --seed 42 --gen-tokens 200 --temperature 0.7
+# 自定义文本训练的 checkpoint 同理；不带 --text 时词表随 checkpoint 恢复
+python mini_ai.py gpt --generate-only --resume ckpt.npz --text 我的文章.txt --prompt "你好"
+```
+
+- `--generate-only` 须同时给 `--resume` 指定要加载的 checkpoint；
+  与 `--steps` / `--checkpoint` / `--checkpoint-every` / `--fast`
+  同时出现会明确报错，不静默忽略。源 checkpoint 文件原样不动。
+- 词表映射与模型结构随 checkpoint 恢复，不带 `--text` 也能生成；
+  带 `--text` 时其词表必须与 checkpoint 完全一致。`--prompt`
+  的每个字符都须在词表内，含词表外字符明确报错、不静默删字；
+  未给 `--prompt` 时默认用 `A neural network `（词表含这些字符
+  时）、`--text` 开头或词表首字符。
+- `--seed` 给定时用它生成（同种子结果确定）；未给时恢复
+  checkpoint 保存的随机数状态——与训练结束时生成消费的是同一
+  状态，同 prompt / 长度 / 温度下结果与训练时一致。文件未保存
+  随机数状态且未给 `--seed` 时明确报错。`--gen-tokens`（非负
+  整数，默认 300）与 `--temperature`（正有限数，默认 0.8）控制
+  生成长度与温度，训练模式下同样生效，非法值明确报错。
+- 旧 version 1 纯权重文件（无词表映射）、非 GPT 文件、文件损坏
+  或不存在、词表不一致都会明确报错并以非零退出码结束，不会
+  假装生成成功。Python API 为
+  `demo_gpt(generate_only=True, resume=...)` 或
+  `generate_from_checkpoint(...)`。
+
 ## 演示输出示例
 
 **CNN**：识别四种带噪声的图形（圆环 / 方框 / 十字 / 叉号），12 轮后测试准确率 100%。
@@ -228,7 +259,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 150 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 157 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 

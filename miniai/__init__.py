@@ -17,7 +17,7 @@ from .checkpoint import (CheckpointError, demo_weights, inspect_checkpoint,
                          save_weights)
 from .cnn import CNN, demo_cnn, make_shapes
 from .demos import demo_kmeans, demo_mlp, gradcheck, selftest
-from .gpt import GPT, Block, demo_gpt
+from .gpt import GPT, Block, demo_gpt, generate_from_checkpoint
 from .nn import Adam, Dense, LayerNorm, MLP, clip_grad
 from .rl import CartPole, demo_rl, render_cartpole, rollout
 from .tools import ascii_map, kmeans, make_spirals, sparkline
@@ -28,7 +28,7 @@ __all__ = [
     "Adam", "clip_grad", "MLP", "Dense", "LayerNorm",
     "make_spirals", "kmeans", "ascii_map", "sparkline",
     "make_shapes", "CNN", "demo_cnn",
-    "Block", "GPT", "demo_gpt",
+    "Block", "GPT", "demo_gpt", "generate_from_checkpoint",
     "CartPole", "rollout", "render_cartpole", "demo_rl",
     "demo_mlp", "demo_kmeans", "gradcheck", "selftest",
     "line_chart_svg", "decision_boundary_svg", "html_page", "demo_viz",

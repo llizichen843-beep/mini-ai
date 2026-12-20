@@ -119,9 +119,122 @@ def _lr_at(step):
     return BASE_LR * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * frac)))
 
 
+def _validate_generation_params(seed, gen_tokens, temperature):
+    """校验生成参数（seed 可为 None，表示由调用方决定来源）。"""
+    if seed is not None and (not isinstance(seed, int)
+                             or isinstance(seed, bool) or seed < 0):
+        raise ValueError(f"seed 必须是非负整数，实际 {seed!r}")
+    if not isinstance(gen_tokens, int) or isinstance(gen_tokens, bool) \
+            or gen_tokens < 0:
+        raise ValueError(f"gen_tokens 必须是非负整数，实际 {gen_tokens!r}")
+    if isinstance(temperature, bool) \
+            or not isinstance(temperature, (int, float)) \
+            or not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError(
+            f"temperature 必须是正有限数，实际 {temperature!r}")
+
+
+def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
+                             gen_tokens=300, temperature=0.8):
+    """仅生成：加载 GPT checkpoint 生成文本，不训练。
+
+    词表映射与模型结构随 checkpoint 恢复，不带 text 也可生成；
+    带 text 时其词表必须与 checkpoint 完全一致（顺序即 token
+    id），不一致明确抛 CheckpointError。prompt 的每个字符都须
+    在词表内，含词表外字符明确报错、不静默删字；未给 prompt 时
+    默认用 "A neural network "（词表含这些字符时）、text 开头
+    或词表首字符。seed 给定时用它新建生成随机数发生器；未给
+    时恢复 checkpoint 保存的随机数状态（与训练结束时生成消费
+    的是同一状态，故同 prompt/长度/温度下结果与训练时一致），
+    文件未保存随机数状态则明确报错并提示改给 seed。旧 version
+    1 纯权重文件（无词表映射）、非 GPT 文件、文件损坏或不存在
+    同样明确报错。不更新参数、不写任何 checkpoint 文件，源
+    文件原样不动。
+
+    返回 dict：generated / prompt / model / vocab / step /
+    resumed_from / gen_tokens / temperature / seed。
+    """
+    from .checkpoint import (CheckpointError, inspect_checkpoint,
+                             load_checkpoint)
+
+    _validate_generation_params(seed, gen_tokens, temperature)
+    if not resume:
+        raise ValueError("仅生成模式须给 resume 指定 checkpoint 路径")
+    if prompt is not None and (not isinstance(prompt, str) or not prompt):
+        raise ValueError(f"prompt 必须是非空字符串，实际 {prompt!r}")
+    print("=== mini-GPT: 仅生成（不训练）===")
+    meta = inspect_checkpoint(resume)  # 损坏/缺失文件在此明确报错
+    if meta["model_type"] != "GPT":
+        raise CheckpointError(
+            f"仅生成需要 GPT checkpoint，文件模型类型是 "
+            f"{meta['model_type']}")
+    if meta.get("vocab") is None:
+        raise CheckpointError(
+            f"文件 version={meta['version']} 未保存词表映射，"
+            "无法仅生成（不知道 token id 对应哪个字符）；请用 "
+            "--checkpoint 重新保存带完整状态的 checkpoint"
+            "（version 2）")
+    chars = meta["vocab"]
+    corpus = None
+    if text:
+        with open(text, encoding="utf-8") as f:
+            corpus = f.read()
+        if sorted(set(corpus)) != chars:
+            raise CheckpointError(
+                "词表映射与当前语料不一致（顺序即 token id），拒绝"
+                "生成造成 id 错位；自定义文本训练的 checkpoint "
+                "须传同一 --text，或不带 --text 直接用 checkpoint "
+                "中的词表")
+    if seed is None and meta.get("rng_state") is None:
+        raise CheckpointError(
+            f"文件 version={meta['version']} 未保存随机数状态，"
+            "仅生成时请明确给 seed 指定生成随机种子")
+    cfg = meta["config"]
+    try:
+        model = GPT(cfg["vocab"], block=cfg["block"], d=cfg["d"],
+                    heads=cfg["heads"], layers=cfg["layers"], seed=0)
+    except (KeyError, TypeError, ValueError) as e:
+        raise CheckpointError(
+            f"checkpoint config 无法重建 GPT: {cfg!r} ({e})") from e
+    rng = np.random.default_rng(seed if seed is not None else 0)
+    info = load_checkpoint(resume, model=model,
+                           rng=rng if seed is None else None,
+                           vocab=chars)
+    chars, stoi = info["vocab"], info["stoi"]
+    if prompt is None:
+        if corpus:
+            prompt = corpus[:17]
+        elif set("A neural network ") <= set(chars):
+            prompt = "A neural network "
+        else:
+            prompt = chars[0]
+    unknown = sorted(set(prompt) - set(stoi))
+    if unknown:
+        raise ValueError(
+            f"prompt 含词表外字符 {unknown}，拒绝静默删字后生成；"
+            "请换用 checkpoint 词表内的字符")
+    step = info["step"]
+    print(f"从 checkpoint {resume} 加载: 已训练 {step} 步, "
+          f"词表 {len(chars)} (映射随文件恢复"
+          f"{'并已与语料核对' if text else ''}), "
+          f"仅生成 {gen_tokens} 个字符, 不训练、不写 checkpoint")
+    out = model.generate([stoi[c] for c in prompt], gen_tokens,
+                         temperature=temperature, seed=rng)
+    generated = "".join(chars[i] for i in out)
+    print(f"\n--- 模型生成的文字 (提示词: {prompt!r}) ---")
+    print(generated)
+    print("\n注: 仅生成模式未训练、未更新参数、未写入 checkpoint; "
+          "同种子/同 checkpoint 随机数状态下结果确定。")
+    return {"generated": generated, "prompt": prompt, "model": model,
+            "vocab": chars, "step": step, "resumed_from": resume,
+            "gen_tokens": gen_tokens, "temperature": temperature,
+            "seed": seed}
+
+
 def demo_gpt(fast=False, text=None, prompt=None, steps=None,
-             checkpoint=None, resume=None, seed=0, gen_tokens=300,
-             checkpoint_every=None):
+             checkpoint=None, resume=None, seed=None, gen_tokens=300,
+             checkpoint_every=None, generate_only=False,
+             temperature=0.8):
     """训练 mini-GPT 并生成文本，可存 checkpoint / 断点续训。
 
     steps：本次运行的训练步数（默认 1000，fast 时 500）。
@@ -149,9 +262,20 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     确定性种子下，分段续训与不间断训练的 loss、生成文本与最终
     参数逐元素一致（学习率按绝对步数衰减，见 _lr_at）。
 
-    返回 dict：start_step / end_step / losses（本次每步）/
-    generated / checkpoint / resumed_from / checkpoint_every /
-    periodic_checkpoints（[{"step": 步数, "path": 路径}, ...]）。
+    generate_only：仅生成模式，须给 resume 指定 checkpoint，
+    加载后只生成、不训练（见 generate_from_checkpoint）；与
+    steps / checkpoint / checkpoint_every / fast 冲突时明确
+    报错，不静默忽略。此时 seed 未给则恢复 checkpoint 的
+    随机数状态，给定则用它生成。temperature 为生成温度
+    （正有限数，默认 0.8，训练模式同样生效），gen_tokens 为
+    生成字符数（非负整数，默认 300）。
+
+    返回 dict：start_step / end_step / losses（本次每步，
+    仅生成时为空）/ generated / checkpoint / resumed_from /
+    checkpoint_every / periodic_checkpoints
+    （[{"step": 步数, "path": 路径}, ...]）/ generate_only /
+    gen_tokens / temperature；仅生成时另含 model / prompt /
+    vocab。seed 未给时训练模式按 0 处理（与旧默认一致）。
     """
     # checkpoint 模块反过来 import 本模块的 GPT，须延迟导入防循环
     from .checkpoint import (CheckpointError, inspect_checkpoint,
@@ -161,11 +285,33 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     if steps is not None and (not isinstance(steps, int)
                               or isinstance(steps, bool) or steps < 1):
         raise ValueError(f"steps 必须是正整数，实际 {steps!r}")
-    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
-        raise ValueError(f"seed 必须是非负整数，实际 {seed!r}")
-    if not isinstance(gen_tokens, int) or isinstance(gen_tokens, bool) \
-            or gen_tokens < 0:
-        raise ValueError(f"gen_tokens 必须是非负整数，实际 {gen_tokens!r}")
+    _validate_generation_params(seed, gen_tokens, temperature)
+    if generate_only:
+        conflicts = [name for name, given in
+                     (("steps", steps is not None),
+                      ("checkpoint", bool(checkpoint)),
+                      ("checkpoint_every", checkpoint_every is not None),
+                      ("fast", bool(fast))) if given]
+        if conflicts:
+            raise ValueError(
+                f"generate_only（仅生成）与 {conflicts} 冲突："
+                "仅生成不训练、不写 checkpoint，请去掉这些参数")
+        if not resume:
+            raise ValueError(
+                "generate_only（仅生成）须给 resume 指定要加载的 "
+                "checkpoint 路径")
+        result = generate_from_checkpoint(
+            resume, text=text, prompt=prompt, seed=seed,
+            gen_tokens=gen_tokens, temperature=temperature)
+        step = result["step"]
+        return {"start_step": step, "end_step": step, "losses": [],
+                "generated": result["generated"], "checkpoint": None,
+                "resumed_from": resume, "checkpoint_every": None,
+                "periodic_checkpoints": [], "generate_only": True,
+                "gen_tokens": gen_tokens, "temperature": temperature,
+                "model": result["model"], "prompt": result["prompt"],
+                "vocab": result["vocab"]}
+    seed = 0 if seed is None else seed
     if checkpoint_every is not None:
         if not isinstance(checkpoint_every, int) \
                 or isinstance(checkpoint_every, bool) \
@@ -292,7 +438,7 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     prompt = prompt or ("A neural network " if not text else corpus[:17])
     prompt = "".join(c for c in prompt if c in stoi) or corpus[:17]
     out = model.generate([stoi[c] for c in prompt], gen_tokens,
-                         temperature=0.8, seed=rng)
+                         temperature=temperature, seed=rng)
     generated = "".join(chars[i] for i in out)
     print(f"\n--- 模型生成的文字 (提示词: {prompt!r}) ---")
     print(generated)
@@ -301,4 +447,6 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
             "losses": losses, "generated": generated,
             "checkpoint": checkpoint, "resumed_from": resume,
             "checkpoint_every": checkpoint_every,
-            "periodic_checkpoints": periodic_checkpoints}
+            "periodic_checkpoints": periodic_checkpoints,
+            "generate_only": False, "gen_tokens": gen_tokens,
+            "temperature": temperature}
