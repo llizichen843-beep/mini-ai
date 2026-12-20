@@ -13,6 +13,8 @@
   python mini_ai.py weights --out mlp.npz  # 训练小 MLP 并演示权重保存/加载
   python mini_ai.py --fast       # 快速模式 (训练量减半)
   python mini_ai.py gpt --text my.txt --prompt "你好"   # 用自己的文本训练 GPT
+  python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz  # 训练 400 步并存 checkpoint
+  python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
 
 依赖: pip install numpy   (需要 numpy >= 1.20)
 """
@@ -22,7 +24,7 @@ import time
 
 from miniai import *  # noqa: F401,F403 - 兼容旧的单文件导入方式
 from miniai import __all__ as _exports
-from miniai.checkpoint import demo_weights
+from miniai.checkpoint import CheckpointError, demo_weights
 from miniai.cnn import demo_cnn
 from miniai.demos import demo_kmeans, demo_mlp, selftest
 from miniai.gpt import demo_gpt
@@ -44,6 +46,10 @@ def main():
     ap.add_argument("--text", help="gpt 演示: 用自己的 UTF-8 文本文件训练 (中英文都行)")
     ap.add_argument("--prompt", help="gpt 演示: 生成时的开头文字")
     ap.add_argument("--out", help="viz 输出目录 (默认 viz-out) / weights 权重文件路径 (默认 mlp-weights.npz)")
+    ap.add_argument("--steps", type=int, help="gpt 演示: 本次训练步数 (默认 1000, --fast 时 500)")
+    ap.add_argument("--seed", type=int, help="gpt 演示: 随机种子 (默认 0, 只影响全新训练的初始化与抽 batch)")
+    ap.add_argument("--checkpoint", help="gpt 演示: 训练结束后保存 checkpoint 到该路径 (含 Adam 状态/词表/步数/随机数状态)")
+    ap.add_argument("--resume", help="gpt 演示: 从 checkpoint 恢复并继续训练 --steps 步")
     args = ap.parse_args()
     # "all" 原地展开, 这样 `all selftest` 也会真的跑 selftest (旧实现会吞掉它)
     names = []
@@ -54,12 +60,29 @@ def main():
             ap.error(f"未知演示 {n!r}, 可选: {', '.join(DEMOS)}, all")
     if (args.text or args.prompt) and "gpt" not in names:
         ap.error("--text/--prompt 只对 gpt 演示有效")
+    if (args.steps is not None or args.seed is not None
+            or args.checkpoint or args.resume) and "gpt" not in names:
+        ap.error("--steps/--seed/--checkpoint/--resume 只对 gpt 演示有效")
+    if args.steps is not None and args.steps < 1:
+        ap.error(f"--steps 必须是正整数, 实际 {args.steps}")
+    if args.seed is not None and args.seed < 0:
+        ap.error(f"--seed 必须是非负整数, 实际 {args.seed}")
     if args.out and not ({"viz", "weights"} & set(names)):
         ap.error("--out 只对 viz/weights 演示有效")
     for n in names:
         t0 = time.time()
-        result = DEMOS[n](args.fast, **({'text': args.text, 'prompt': args.prompt} if n == 'gpt'
-                                        else {'out': args.out} if n in ('viz', 'weights') and args.out else {}))
+        kwargs = ({'text': args.text, 'prompt': args.prompt,
+                   'steps': args.steps, 'checkpoint': args.checkpoint,
+                   'resume': args.resume, 'seed': args.seed or 0}
+                  if n == 'gpt'
+                  else {'out': args.out} if n in ('viz', 'weights') and args.out else {})
+        try:
+            result = DEMOS[n](args.fast, **kwargs)
+        except (CheckpointError, FileNotFoundError) as e:
+            # checkpoint 损坏/词表不一致/旧 v1 缺状态/文件不存在:
+            # 明确报错并以非零退出, 不假装续训成功, 也不甩 traceback
+            print(f"错误: {e}", file=sys.stderr)
+            sys.exit(1)
         print(f"[{n} 用时 {time.time() - t0:.1f}s]\n")
         if result is False:  # selftest 失败必须让退出码非零, 不能假装成功
             sys.exit(1)
