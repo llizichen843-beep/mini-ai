@@ -129,7 +129,7 @@ class TestCompatibility(unittest.TestCase):
                      "save_weights", "load_weights", "load_model",
                      "inspect_weights", "CheckpointError", "demo_weights",
                      "save_checkpoint", "load_checkpoint",
-                     "inspect_checkpoint"]:
+                     "inspect_checkpoint", "periodic_checkpoint_path"]:
             self.assertTrue(hasattr(mini_ai, name), name)
         self.assertEqual(
             sorted(mini_ai.DEMOS),

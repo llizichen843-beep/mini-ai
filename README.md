@@ -32,6 +32,7 @@ python mini_ai.py rl               # 强化学习（约 2 秒）
 python mini_ai.py gpt              # 迷你 GPT（约 1 分钟）
 python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz   # 训练 400 步并存 checkpoint
 python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
+python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存周期档案
 python mini_ai.py selftest         # 梯度检验
 python mini_ai.py viz              # 训练曲线+决策边界 SVG/HTML 报告 (viz-out/)
 python mini_ai.py weights --out mlp.npz  # 训练小 MLP 并演示权重保存/加载
@@ -118,12 +119,16 @@ python mini_ai.py gpt --text 我的文章.txt --prompt "你好"
 
 支持中英文 UTF-8 文本（至少 128 个字符）。内置语料只有约 2KB，模型会把原文基本背下来；文本越长，生成越像"创作"而不是"复读"。
 
-## GPT 断点续训（--checkpoint / --resume）
+## GPT 断点续训（--checkpoint / --checkpoint-every / --resume）
 
 ```bash
 python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz
 # 换个进程继续：再训练 600 步，并把 checkpoint 更新到同一文件
 python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz
+# 周期存档：每 200 步（绝对步数）另存 ckpt.step000200.npz 等派生文件
+python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200
+# 中途被杀时可从最近的周期档案继续
+python mini_ai.py gpt --steps 400 --resume ckpt.step000600.npz --checkpoint ckpt.npz
 # 自定义文本同理，续训时须传同一 --text（词表必须一致）
 python mini_ai.py gpt --text 我的文章.txt --steps 400 --checkpoint ckpt.npz
 python mini_ai.py gpt --text 我的文章.txt --steps 600 --resume ckpt.npz
@@ -140,12 +145,28 @@ python mini_ai.py gpt --text 我的文章.txt --steps 600 --resume ckpt.npz
   （固定 1000 步 horizon，之后保持下限；默认 1000 步完整训练与
   旧行为一致，`--fast` 的 500 步不再衰减到底），生成使用训练的
   随机数发生器（checkpoint 在生成之前保存）。
+- `--checkpoint-every N`（正整数，须同时给 `--checkpoint`）在
+  训练中按**绝对步数**周期存档：每逢 N 的倍数，另存一份完整
+  version 2 checkpoint 到派生文件 `<stem>.step<六位步数><ext>`
+  （`ckpt.npz` → `ckpt.step000200.npz`；无扩展名直接追加，步数
+  超六位不截断，`periodic_checkpoint_path()` 可算文件名）。各步
+  文件互不覆盖；任一计划中的周期文件已存在时，训练开始前就
+  明确报错拒绝（不覆盖旧档案，换基础路径或移走旧文件再跑），
+  保存时亦不覆盖。训练结束仍把最终 checkpoint 写到
+  `--checkpoint` 原路径（可覆盖）；结束步恰逢周期时两份并存、
+  内容一致，本次步数内没有 N 的倍数则只存最终文件。周期存档
+  只读随机数状态、不消费随机数，不改变训练轨迹；任一周期文件
+  都可直接 `--resume`，续训结果与不间断训练等价（有端到端
+  测试验证）。周期保存失败（如磁盘满）立即中止并以非零退出，
+  更早的周期文件完好可续训，不假装训练完成。
 - 词表与当前语料不一致、文件损坏或不存在、旧 version 1 纯权重
   文件（无优化器/词表/步数/随机数状态）都会明确报错并以非零
   退出码结束，不会假装续训成功。
-- 限制：只在本次训练结束时保存（无周期性自动存档，中途杀进程
-  会丢本次进度）；演示的 base 学习率固定为 5e-3，续训时按绝对
-  步数重新计算，不沿用文件里保存的 lr 值。
+- 限制：不带 `--checkpoint-every` 时只在本次训练结束时保存，
+  中途杀进程会丢本次进度；周期档案不会自动清理，间隔太小会
+  产生很多文件（每个约含全部权重与 Adam 状态）。演示的 base
+  学习率固定为 5e-3，续训时按绝对步数重新计算，不沿用文件里
+  保存的 lr 值。
 
 ## 演示输出示例
 
@@ -207,7 +228,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 138 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 150 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 

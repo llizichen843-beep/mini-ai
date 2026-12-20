@@ -15,6 +15,7 @@
   python mini_ai.py gpt --text my.txt --prompt "你好"   # 用自己的文本训练 GPT
   python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz  # 训练 400 步并存 checkpoint
   python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
+  python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存 ckpt.step000200.npz 等
 
 依赖: pip install numpy   (需要 numpy >= 1.20)
 """
@@ -49,6 +50,8 @@ def main():
     ap.add_argument("--steps", type=int, help="gpt 演示: 本次训练步数 (默认 1000, --fast 时 500)")
     ap.add_argument("--seed", type=int, help="gpt 演示: 随机种子 (默认 0, 只影响全新训练的初始化与抽 batch)")
     ap.add_argument("--checkpoint", help="gpt 演示: 训练结束后保存 checkpoint 到该路径 (含 Adam 状态/词表/步数/随机数状态)")
+    ap.add_argument("--checkpoint-every", type=int,
+                    help="gpt 演示: 训练中每 N 步 (绝对步数) 另存周期 checkpoint 到派生文件 <stem>.step<步数><ext>, 不覆盖已有文件; 须同时给 --checkpoint")
     ap.add_argument("--resume", help="gpt 演示: 从 checkpoint 恢复并继续训练 --steps 步")
     args = ap.parse_args()
     # "all" 原地展开, 这样 `all selftest` 也会真的跑 selftest (旧实现会吞掉它)
@@ -61,10 +64,15 @@ def main():
     if (args.text or args.prompt) and "gpt" not in names:
         ap.error("--text/--prompt 只对 gpt 演示有效")
     if (args.steps is not None or args.seed is not None
-            or args.checkpoint or args.resume) and "gpt" not in names:
-        ap.error("--steps/--seed/--checkpoint/--resume 只对 gpt 演示有效")
+            or args.checkpoint or args.resume
+            or args.checkpoint_every is not None) and "gpt" not in names:
+        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--resume 只对 gpt 演示有效")
     if args.steps is not None and args.steps < 1:
         ap.error(f"--steps 必须是正整数, 实际 {args.steps}")
+    if args.checkpoint_every is not None and args.checkpoint_every < 1:
+        ap.error(f"--checkpoint-every 必须是正整数, 实际 {args.checkpoint_every}")
+    if args.checkpoint_every is not None and not args.checkpoint:
+        ap.error("--checkpoint-every 须同时给 --checkpoint 作为基础路径 (周期文件由它派生)")
     if args.seed is not None and args.seed < 0:
         ap.error(f"--seed 必须是非负整数, 实际 {args.seed}")
     if args.out and not ({"viz", "weights"} & set(names)):
@@ -73,14 +81,16 @@ def main():
         t0 = time.time()
         kwargs = ({'text': args.text, 'prompt': args.prompt,
                    'steps': args.steps, 'checkpoint': args.checkpoint,
+                   'checkpoint_every': args.checkpoint_every,
                    'resume': args.resume, 'seed': args.seed or 0}
                   if n == 'gpt'
                   else {'out': args.out} if n in ('viz', 'weights') and args.out else {})
         try:
             result = DEMOS[n](args.fast, **kwargs)
-        except (CheckpointError, FileNotFoundError) as e:
-            # checkpoint 损坏/词表不一致/旧 v1 缺状态/文件不存在:
-            # 明确报错并以非零退出, 不假装续训成功, 也不甩 traceback
+        except (CheckpointError, OSError) as e:
+            # checkpoint 损坏/词表不一致/旧 v1 缺状态/文件不存在/
+            # 周期文件已存在/存档写失败 (磁盘满等 OSError):
+            # 明确报错并以非零退出, 不假装成功, 也不甩 traceback
             print(f"错误: {e}", file=sys.stderr)
             sys.exit(1)
         print(f"[{n} 用时 {time.time() - t0:.1f}s]\n")
