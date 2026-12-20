@@ -94,7 +94,10 @@ class GPT:
             raise ValueError(f"temperature 必须是正有限数, 实际 {temperature!r}")
         if min(ids) < 0 or max(ids) >= self.vocab:
             raise ValueError(f"起始 token 必须在 [0, {self.vocab}) 内, 实际 {ids}")
-        rng = np.random.default_rng(seed)
+        # seed 可为整数（新建 Generator）或现成的 Generator（直接
+        # 消费其状态，演示的断点续训靠它让生成结果随训练轨迹确定）
+        rng = seed if isinstance(seed, np.random.Generator) \
+            else np.random.default_rng(seed)
         for _ in range(n):
             logits = self(np.array([ids[-self.block:]])).data[0, -1] / temperature
             p = np.exp(logits - logits.max())
@@ -102,42 +105,145 @@ class GPT:
         return ids
 
 
-def demo_gpt(fast=False, text=None, prompt=None):
+# 学习率余弦衰减的固定 horizon（绝对步数）：默认 1000 步完整训练与
+# 旧行为一致；按绝对步数而非本次步数衰减，断点续训与不间断训练
+# 的学习率轨迹才逐元素一致。超过 horizon 后保持下限 0.1 * base_lr。
+LR_HORIZON = 1000
+BASE_LR = 5e-3
+
+
+def _lr_at(step):
+    """第 step 步（绝对步数，从 1 起）的学习率。"""
+    frac = min(step, LR_HORIZON) / LR_HORIZON
+    return BASE_LR * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * frac)))
+
+
+def demo_gpt(fast=False, text=None, prompt=None, steps=None,
+             checkpoint=None, resume=None, seed=0, gen_tokens=300):
+    """训练 mini-GPT 并生成文本，可存 checkpoint / 断点续训。
+
+    steps：本次运行的训练步数（默认 1000，fast 时 500）。
+    checkpoint：训练结束后把权重 + Adam 状态 + 词表映射 + 步数 +
+    随机数状态存到该路径（version 2 checkpoint，原子写、路径原样）。
+    resume：从 checkpoint 恢复上述全部状态后继续训练 steps 步；
+    语料词表必须与 checkpoint 中的词表映射完全一致（自定义文本
+    续训须传同一 --text），旧 version 1 纯权重文件、文件损坏、
+    缺优化器/词表/步数/随机数状态都会抛 CheckpointError，
+    不假装续训。模型结构（block/d/heads/layers）以 checkpoint
+    的 config 为准。seed 只影响全新训练的初始化与抽 batch
+    （续训时权重与随机数状态来自文件）。生成使用训练 rng
+    （checkpoint 在生成之前保存），故生成文本也随训练轨迹确定。
+    确定性种子下，分段续训与不间断训练的 loss、生成文本与最终
+    参数逐元素一致（学习率按绝对步数衰减，见 _lr_at）。
+
+    返回 dict：start_step / end_step / losses（本次每步）/
+    generated / checkpoint / resumed_from。
+    """
+    # checkpoint 模块反过来 import 本模块的 GPT，须延迟导入防循环
+    from .checkpoint import (CheckpointError, inspect_checkpoint,
+                             load_checkpoint, save_checkpoint)
+
+    if steps is not None and (not isinstance(steps, int)
+                              or isinstance(steps, bool) or steps < 1):
+        raise ValueError(f"steps 必须是正整数，实际 {steps!r}")
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ValueError(f"seed 必须是非负整数，实际 {seed!r}")
+    if not isinstance(gen_tokens, int) or isinstance(gen_tokens, bool) \
+            or gen_tokens < 0:
+        raise ValueError(f"gen_tokens 必须是非负整数，实际 {gen_tokens!r}")
     print("=== mini-GPT: 字符级 Transformer ===")
     if text:
         with open(text, encoding="utf-8") as f:
             corpus = f.read()
     else:
         corpus = CORPUS
-    T, B = 32, 16
-    if len(corpus) < 4 * T:
-        raise SystemExit(f"文本太短 ({len(corpus)} 字符), 至少需要 {4 * T} 字符")
     chars = sorted(set(corpus))
     stoi = {c: i for i, c in enumerate(chars)}
     data = np.array([stoi[c] for c in corpus])
-    V = len(chars)
-    model = GPT(V, block=T, d=64, heads=4, layers=2)
-    opt = Adam(model.params, lr=5e-3)
-    steps, rng, base_lr, losses = (500 if fast else 1000), np.random.default_rng(0), 5e-3, []
-    print(f"语料 {len(corpus)} 字符, 词表 {V}, 参数量 {sum(p.data.size for p in model.params):,}, 训练 {steps} 步")
+    V, B = len(chars), 16
+    steps = steps if steps is not None else (500 if fast else 1000)
+
+    start_step = 0
+    if resume:
+        meta = inspect_checkpoint(resume)  # 损坏文件在此明确报错
+        if meta["model_type"] != "GPT":
+            raise CheckpointError(
+                f"--resume 需要 GPT checkpoint，文件模型类型是 "
+                f"{meta['model_type']}")
+        missing = [k for k in ("optimizer", "vocab", "step", "rng_state")
+                   if meta.get(k) is None]
+        if missing:
+            raise CheckpointError(
+                f"文件 version={meta['version']} 未保存续训状态 "
+                f"{missing}，无法断点续训；请用 --checkpoint 重新"
+                "保存带完整状态的 checkpoint（version 2）")
+        if meta["vocab"] != chars:
+            raise CheckpointError(
+                "词表映射与当前语料不一致（顺序即 token id），拒绝"
+                "续训造成 id 错位；自定义文本训练的 checkpoint "
+                "续训时须传同一 --text")
+        cfg = meta["config"]
+        T = cfg["block"]
+        if len(corpus) < 4 * T:
+            raise CheckpointError(
+                f"语料太短 ({len(corpus)} 字符)，checkpoint 的 "
+                f"block={T} 至少需要 {4 * T} 字符")
+        try:
+            model = GPT(cfg["vocab"], block=cfg["block"], d=cfg["d"],
+                        heads=cfg["heads"], layers=cfg["layers"], seed=seed)
+        except (KeyError, TypeError, ValueError) as e:
+            raise CheckpointError(
+                f"checkpoint config 无法重建 GPT: {cfg!r} ({e})") from e
+        opt = Adam(model.params, lr=BASE_LR)
+        rng = np.random.default_rng(seed)
+        info = load_checkpoint(resume, model=model, optimizer=opt,
+                               rng=rng, vocab=chars)
+        # 词表映射以 checkpoint 恢复出的为准（已与语料核对一致）
+        chars, stoi = info["vocab"], info["stoi"]
+        start_step = info["step"]
+        print(f"从 checkpoint {resume} 恢复: 已训练 {start_step} 步, "
+              f"词表 {len(chars)} (映射已核对), Adam t="
+              f"{info['optimizer_state']['t']}, 继续训练 {steps} 步")
+    else:
+        T = 32
+        if len(corpus) < 4 * T:
+            raise SystemExit(f"文本太短 ({len(corpus)} 字符), 至少需要 {4 * T} 字符")
+        model = GPT(V, block=T, d=64, heads=4, layers=2, seed=seed)
+        opt = Adam(model.params, lr=BASE_LR)
+        rng = np.random.default_rng(seed)
+
+    end_step = start_step + steps
+    losses = []
+    print(f"语料 {len(corpus)} 字符, 词表 {V}, 参数量 {sum(p.data.size for p in model.params):,}, 训练 {steps} 步 (步数 {start_step + 1}-{end_step})")
     t0 = time.time()
-    for step in range(1, steps + 1):
+    for step in range(start_step + 1, end_step + 1):
         ix = rng.integers(0, len(data) - T - 1, B)
         xb = np.stack([data[i:i + T] for i in ix])
         yb = np.stack([data[i + 1:i + T + 1] for i in ix])
-        opt.lr = base_lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / steps)))  # 余弦衰减
+        opt.lr = _lr_at(step)  # 按绝对步数衰减，续训轨迹与不间断一致
         opt.zero_grad()
         loss = cross_entropy(model(xb).reshape(B * T, V), yb.reshape(-1))
         loss.backward()
         clip_grad(model.params, 1.0)
         opt.step()
         losses.append(float(loss.data))
-        if step == 1 or step % 100 == 0:
+        if step == start_step + 1 or step % 100 == 0 or step == end_step:
             print(f"step {step:4d}  loss {losses[-1]:.3f}  ({time.time() - t0:.0f}s)")
     print("loss 曲线:", sparkline(losses[::max(1, steps // 50)]))
+    if checkpoint:
+        save_checkpoint(model, checkpoint, optimizer=opt, vocab=chars,
+                        step=end_step, rng=rng)
+        print(f"checkpoint 已保存到 {checkpoint} (步数 {end_step}, "
+              f"含 Adam 状态/词表映射/随机数状态; "
+              f"用 --resume {checkpoint} 继续训练)")
     prompt = prompt or ("A neural network " if not text else corpus[:17])
     prompt = "".join(c for c in prompt if c in stoi) or corpus[:17]
-    out = model.generate([stoi[c] for c in prompt], 300, temperature=0.8)
+    out = model.generate([stoi[c] for c in prompt], gen_tokens,
+                         temperature=0.8, seed=rng)
+    generated = "".join(chars[i] for i in out)
     print(f"\n--- 模型生成的文字 (提示词: {prompt!r}) ---")
-    print("".join(chars[i] for i in out))
+    print(generated)
     print("\n注: 默认语料只有约 2KB, 模型会记住大部分原文; 用 --text 换成更长的文本, 效果更像'创作'.")
+    return {"start_step": start_step, "end_step": end_step,
+            "losses": losses, "generated": generated,
+            "checkpoint": checkpoint, "resumed_from": resume}
