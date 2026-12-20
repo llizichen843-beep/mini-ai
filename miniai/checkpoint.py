@@ -187,10 +187,13 @@ def _weight_arrays(model):
     return named, model_type, config, arrays, manifest
 
 
-def _atomic_write_npz(path, arrays):
-    """先写同目录临时文件再原子改名；父目录不存在时自动创建。
+def _atomic_write_npz(path, arrays, overwrite=True):
+    """先写同目录临时文件再原子落位；父目录不存在时自动创建。
 
     路径原样使用，不自动加 .npz 后缀。返回实际写入的路径字符串。
+    overwrite=False 时用硬链接落位：目标已存在（含预检之后才被
+    别的进程创建）抛 FileExistsError 且原文件原样保留，绝不覆盖；
+    临时文件与目标同目录，硬链接不跨文件系统。
     """
     path = os.fspath(path)
     parent = os.path.dirname(os.path.abspath(path))
@@ -200,12 +203,32 @@ def _atomic_write_npz(path, arrays):
     try:
         with os.fdopen(fd, "wb") as f:  # 传文件对象，np.savez 不会改后缀
             np.savez(f, **arrays)
-        os.replace(tmp, path)
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)  # 已存在则 FileExistsError，不覆盖
+            os.unlink(tmp)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
     return path
+
+
+def periodic_checkpoint_path(path, step):
+    """周期存档的派生文件名：<stem>.step<六位步数><ext>。
+
+    如 ckpt.npz 第 4 步 -> ckpt.step000004.npz；无扩展名则直接
+    追加（ckpt -> ckpt.step000004）；步数超过六位不截断。不同
+    步数文件名互不相同，周期档案互不覆盖。step 须为正整数。
+    """
+    if not _is_int(step) or step < 1:
+        raise ValueError(f"step 必须是正整数，实际 {step!r}")
+    path = os.fspath(path)
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"checkpoint 路径必须是非空字符串，实际 {path!r}")
+    root, ext = os.path.splitext(path)
+    return f"{root}.step{step:06d}{ext}"
 
 
 def save_weights(model, path):
@@ -351,7 +374,7 @@ def _validate_rng_state(state):
 
 
 def save_checkpoint(model, path, optimizer=None, vocab=None, step=None,
-                    rng=None):
+                    rng=None, overwrite=True):
     """保存训练 checkpoint（version 2），供断点续训。
 
     optimizer：绑定该模型参数的 Adam（可只覆盖部分参数，但每个
@@ -360,7 +383,9 @@ def save_checkpoint(model, path, optimizer=None, vocab=None, step=None,
     id（如 sorted(set(corpus))），长度须等于模型词表大小。
     step：训练步数（非负整数）。rng：训练中抽 batch 用的
     np.random.Generator，保存其完整状态。未提供的项存为 null；
-    加载时要求恢复 null 项会明确报错。返回写入的路径字符串。
+    加载时要求恢复 null 项会明确报错。overwrite=False 时目标已
+    存在抛 FileExistsError 且不覆盖（周期存档用）。返回写入的
+    路径字符串。保存只读取 rng 状态、不消费随机数。
     """
     named, model_type, config, arrays, manifest = _weight_arrays(model)
 
@@ -424,7 +449,7 @@ def save_checkpoint(model, path, optimizer=None, vocab=None, step=None,
             "optimizer": optimizer_meta, "vocab": vocab_meta,
             "step": step, "rng_state": rng_meta}
     arrays[_META_KEY] = np.array(json.dumps(meta, ensure_ascii=False))
-    return _atomic_write_npz(path, arrays)
+    return _atomic_write_npz(path, arrays, overwrite=overwrite)
 
 
 # ====================================================================

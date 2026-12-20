@@ -1,5 +1,6 @@
 """mini-GPT：字符级 Transformer。"""
 import math
+import os
 import time
 
 import numpy as np
@@ -119,12 +120,24 @@ def _lr_at(step):
 
 
 def demo_gpt(fast=False, text=None, prompt=None, steps=None,
-             checkpoint=None, resume=None, seed=0, gen_tokens=300):
+             checkpoint=None, resume=None, seed=0, gen_tokens=300,
+             checkpoint_every=None):
     """训练 mini-GPT 并生成文本，可存 checkpoint / 断点续训。
 
     steps：本次运行的训练步数（默认 1000，fast 时 500）。
     checkpoint：训练结束后把权重 + Adam 状态 + 词表映射 + 步数 +
-    随机数状态存到该路径（version 2 checkpoint，原子写、路径原样）。
+    随机数状态存到该路径（version 2 checkpoint，原子写、路径原样，
+    已存在则覆盖——供 resume 与 checkpoint 同一文件推进）。
+    checkpoint_every：周期存档间隔（正整数，须同时给 checkpoint）。
+    训练中绝对步数每逢其倍数，另存一份完整 checkpoint 到派生文件
+    periodic_checkpoint_path(checkpoint, step)（如 ckpt.npz ->
+    ckpt.step000004.npz），各步互不覆盖；任一计划中的周期文件已
+    存在时在训练开始前抛 CheckpointError 拒绝（不覆盖旧档案，
+    换基础路径或移走旧文件再跑），保存时亦不覆盖。周期保存失败
+    （如磁盘满）立即中止训练并抛错，更早的周期文件完好、可直接
+    resume，不假装训练完成。存档只读随机数状态、不消费随机数，
+    不改变训练轨迹。结束步恰逢周期时周期档案与最终 checkpoint
+    并存（内容一致）；本次步数内没有倍数则只存最终文件。
     resume：从 checkpoint 恢复上述全部状态后继续训练 steps 步；
     语料词表必须与 checkpoint 中的词表映射完全一致（自定义文本
     续训须传同一 --text），旧 version 1 纯权重文件、文件损坏、
@@ -137,11 +150,13 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     参数逐元素一致（学习率按绝对步数衰减，见 _lr_at）。
 
     返回 dict：start_step / end_step / losses（本次每步）/
-    generated / checkpoint / resumed_from。
+    generated / checkpoint / resumed_from / checkpoint_every /
+    periodic_checkpoints（[{"step": 步数, "path": 路径}, ...]）。
     """
     # checkpoint 模块反过来 import 本模块的 GPT，须延迟导入防循环
     from .checkpoint import (CheckpointError, inspect_checkpoint,
-                             load_checkpoint, save_checkpoint)
+                             load_checkpoint, periodic_checkpoint_path,
+                             save_checkpoint)
 
     if steps is not None and (not isinstance(steps, int)
                               or isinstance(steps, bool) or steps < 1):
@@ -151,6 +166,16 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     if not isinstance(gen_tokens, int) or isinstance(gen_tokens, bool) \
             or gen_tokens < 0:
         raise ValueError(f"gen_tokens 必须是非负整数，实际 {gen_tokens!r}")
+    if checkpoint_every is not None:
+        if not isinstance(checkpoint_every, int) \
+                or isinstance(checkpoint_every, bool) \
+                or checkpoint_every < 1:
+            raise ValueError(
+                f"checkpoint_every 必须是正整数，实际 {checkpoint_every!r}")
+        if not checkpoint:
+            raise ValueError(
+                "checkpoint_every 须同时给 checkpoint 作为基础路径"
+                "（周期文件由它派生）")
     print("=== mini-GPT: 字符级 Transformer ===")
     if text:
         with open(text, encoding="utf-8") as f:
@@ -213,6 +238,22 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
         rng = np.random.default_rng(seed)
 
     end_step = start_step + steps
+    # 周期存档计划：按绝对步数触发，续训时与不间断训练的存档点
+    # 一致。训练开始前预检全部派生文件，任一已存在就拒绝——
+    # 不覆盖旧档案，也不在训练一半时才发现。
+    periodic_plan = {}
+    if checkpoint_every:
+        for s in range(start_step + 1, end_step + 1):
+            if s % checkpoint_every == 0:
+                periodic_plan[s] = periodic_checkpoint_path(checkpoint, s)
+        existing = [p for p in periodic_plan.values()
+                    if os.path.lexists(p)]
+        if existing:
+            raise CheckpointError(
+                f"周期 checkpoint 文件已存在，拒绝覆盖旧档案: "
+                f"{existing}；请换 --checkpoint 基础路径或先移走"
+                "这些文件")
+    periodic_checkpoints = []
     losses = []
     print(f"语料 {len(corpus)} 字符, 词表 {V}, 参数量 {sum(p.data.size for p in model.params):,}, 训练 {steps} 步 (步数 {start_step + 1}-{end_step})")
     t0 = time.time()
@@ -227,6 +268,18 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
         clip_grad(model.params, 1.0)
         opt.step()
         losses.append(float(loss.data))
+        if step in periodic_plan:
+            path = periodic_plan[step]
+            try:
+                save_checkpoint(model, path, optimizer=opt, vocab=chars,
+                                step=step, rng=rng, overwrite=False)
+            except FileExistsError as e:
+                raise CheckpointError(
+                    f"周期 checkpoint 文件已存在，拒绝覆盖旧档案: "
+                    f"{path}") from e
+            periodic_checkpoints.append({"step": step, "path": path})
+            print(f"周期 checkpoint 已保存到 {path} (步数 {step}; "
+                  f"用 --resume {path} 继续训练)")
         if step == start_step + 1 or step % 100 == 0 or step == end_step:
             print(f"step {step:4d}  loss {losses[-1]:.3f}  ({time.time() - t0:.0f}s)")
     print("loss 曲线:", sparkline(losses[::max(1, steps // 50)]))
@@ -246,4 +299,6 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     print("\n注: 默认语料只有约 2KB, 模型会记住大部分原文; 用 --text 换成更长的文本, 效果更像'创作'.")
     return {"start_step": start_step, "end_step": end_step,
             "losses": losses, "generated": generated,
-            "checkpoint": checkpoint, "resumed_from": resume}
+            "checkpoint": checkpoint, "resumed_from": resume,
+            "checkpoint_every": checkpoint_every,
+            "periodic_checkpoints": periodic_checkpoints}
