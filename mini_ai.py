@@ -13,6 +13,7 @@
   python mini_ai.py weights --out mlp.npz  # 训练小 MLP 并演示权重保存/加载
   python mini_ai.py --fast       # 快速模式 (训练量减半)
   python mini_ai.py gpt --text my.txt --prompt "你好"   # 用自己的文本训练 GPT
+  python mini_ai.py gpt --text big.txt --stream   # 大语料流式分块读取, 全文不进内存 (轨迹与全量读取一致)
   python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz  # 训练 400 步并存 checkpoint
   python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
   python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存 ckpt.step000200.npz 等
@@ -64,6 +65,10 @@ def main():
                     help="gpt 演示: 生成字符数 (非负整数, 默认 300)")
     ap.add_argument("--temperature", type=float,
                     help="gpt 演示: 生成温度 (正有限数, 默认 0.8)")
+    ap.add_argument("--stream", action="store_true",
+                    help="gpt 演示: 大语料流式分块读取 (须同时给 --text), 全文不进内存, 编码存临时 memmap 训练后自动删除; 轨迹与全量读取一致; --generate-only 时流式扫描 --text 核对词表")
+    ap.add_argument("--chunk-chars", type=int,
+                    help="gpt 演示: 流式读取分块字符数 (正整数, 默认 65536); 须同时给 --stream")
     args = ap.parse_args()
     # "all" 原地展开, 这样 `all selftest` 也会真的跑 selftest (旧实现会吞掉它)
     names = []
@@ -79,8 +84,9 @@ def main():
             or args.checkpoint_every is not None
             or args.checkpoint_keep is not None
             or args.generate_only or args.gen_tokens is not None
-            or args.temperature is not None) and "gpt" not in names:
-        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--checkpoint-keep/--resume/--generate-only/--gen-tokens/--temperature 只对 gpt 演示有效")
+            or args.temperature is not None or args.stream
+            or args.chunk_chars is not None) and "gpt" not in names:
+        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--checkpoint-keep/--resume/--generate-only/--gen-tokens/--temperature/--stream/--chunk-chars 只对 gpt 演示有效")
     if args.gen_tokens is not None and args.gen_tokens < 0:
         ap.error(f"--gen-tokens 必须是非负整数, 实际 {args.gen_tokens}")
     if args.temperature is not None and (
@@ -110,6 +116,12 @@ def main():
         ap.error(f"--checkpoint-keep 必须是正整数 (保留最近 N 个周期档案), 实际 {args.checkpoint_keep}")
     if args.checkpoint_keep is not None and not args.checkpoint:
         ap.error("--checkpoint-keep 须同时给 --checkpoint 作为基础路径 (周期档案由它派生命名)")
+    if args.chunk_chars is not None and args.chunk_chars < 1:
+        ap.error(f"--chunk-chars 必须是正整数, 实际 {args.chunk_chars}")
+    if args.chunk_chars is not None and not args.stream:
+        ap.error("--chunk-chars 只在 --stream 时有意义, 请同时给 --stream")
+    if args.stream and not args.text:
+        ap.error("--stream（流式读取）须同时给 --text 指定语料文件 (内置语料已在内存里, 无需流式)")
     if args.seed is not None and args.seed < 0:
         ap.error(f"--seed 必须是非负整数, 实际 {args.seed}")
     if args.out and not ({"viz", "weights"} & set(names)):
@@ -125,7 +137,9 @@ def main():
                    'gen_tokens': (300 if args.gen_tokens is None
                                   else args.gen_tokens),
                    'temperature': (0.8 if args.temperature is None
-                                   else args.temperature)}
+                                   else args.temperature),
+                   'stream': args.stream,
+                   'chunk_chars': args.chunk_chars}
                   if n == 'gpt'
                   else {'out': args.out} if n in ('viz', 'weights') and args.out else {})
         try:
@@ -134,7 +148,8 @@ def main():
             # checkpoint 损坏/词表不一致/旧 v1 缺状态/文件不存在/
             # 周期文件已存在/存档写失败 (磁盘满等 OSError)/
             # 保留策略删除失败 (CheckpointError)/
-            # 仅生成 prompt 含词表外字符等校验错误 (ValueError):
+            # 仅生成 prompt 含词表外字符、流式两遍之间语料文件
+            # 被改动等校验错误 (ValueError):
             # 明确报错并以非零退出, 不假装成功, 也不甩 traceback
             print(f"错误: {e}", file=sys.stderr)
             sys.exit(1)

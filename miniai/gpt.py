@@ -1,6 +1,8 @@
 """mini-GPT：字符级 Transformer。"""
+import contextlib
 import math
 import os
+import tempfile
 import time
 
 import numpy as np
@@ -25,6 +27,132 @@ A language model learns to predict the next token. If it reads enough text, it l
 
 Reinforcement learning is learning by trial and error. An agent takes actions, receives rewards, and slowly learns which actions lead to the best long term result. Clustering finds groups in data without any labels. Good data, careful testing and honest evaluation matter as much as clever algorithms.
 """
+
+
+# 流式读取默认分块大小（字符数）：扫描词表与编码两遍都只在内存里
+# 保留一块文本，内存占用与语料长度无关（词表本身除外）。
+DEFAULT_CHUNK_CHARS = 65536
+
+
+def _validate_chunk_chars(chunk_chars):
+    if not isinstance(chunk_chars, int) or isinstance(chunk_chars, bool) \
+            or chunk_chars < 1:
+        raise ValueError(
+            f"chunk_chars 必须是正整数，实际 {chunk_chars!r}")
+    return chunk_chars
+
+
+def _validate_stream_params(stream, text, chunk_chars):
+    """校验流式参数，返回生效的分块大小（非流式时为 None）。
+
+    stream 须同时给 text（内置语料已在内存里，流式无意义）；
+    chunk_chars 只在 stream 时有意义，单独给明确报错、不静默忽略。
+    """
+    if not isinstance(stream, bool):
+        raise ValueError(f"stream 必须是 bool，实际 {stream!r}")
+    if chunk_chars is not None:
+        _validate_chunk_chars(chunk_chars)
+        if not stream:
+            raise ValueError(
+                "chunk_chars 只在 stream=True 时有意义，"
+                "请同时给 stream=True（CLI 为 --stream）")
+    if stream and not text:
+        raise ValueError(
+            "stream（流式读取）须同时给 text 指定语料文件"
+            "（内置语料已在内存里，无需流式）")
+    return (DEFAULT_CHUNK_CHARS if chunk_chars is None else chunk_chars) \
+        if stream else None
+
+
+def iter_text_chunks(path, chunk_chars=DEFAULT_CHUNK_CHARS):
+    """逐块读 UTF-8 文本文件，每块至多 chunk_chars 个字符。
+
+    内存里同时只有一块文本，与文件大小无关；多字节字符不会被
+    切坏（按字符数读）。参数非法立即抛 ValueError，文件不存在 /
+    编码错误在迭代时抛 OSError / UnicodeDecodeError，不静默跳过。
+    """
+    _validate_chunk_chars(chunk_chars)
+
+    def _chunks():
+        with open(path, encoding="utf-8") as f:
+            while True:
+                chunk = f.read(chunk_chars)
+                if not chunk:
+                    return
+                yield chunk
+
+    return _chunks()
+
+
+def scan_text_corpus(path, chunk_chars=DEFAULT_CHUNK_CHARS):
+    """流式扫描语料：返回 (chars, length, head)。
+
+    chars 为排序后的词表（与 sorted(set(全文)) 一致，顺序即
+    token id），length 为总字符数，head 为开头至多 17 个字符
+    （默认提示词用）。只保留词表集合与当前块，内存有界；
+    空文件返回 ([], 0, "")。
+    """
+    vocab, length, head = set(), 0, ""
+    for chunk in iter_text_chunks(path, chunk_chars):
+        vocab.update(chunk)
+        length += len(chunk)
+        if len(head) < 17:
+            head = (head + chunk)[:17]
+    return sorted(vocab), length, head
+
+
+@contextlib.contextmanager
+def _encoded_corpus_memmap(path, stoi, length, chunk_chars):
+    """第二遍流式编码：逐块把语料编码进临时文件的 np.memmap。
+
+    训练时按随机下标从 memmap 切 batch，RAM 里只有当前块与
+    batch，与语料长度无关；代价是临时目录里一份
+    length * (1/2/4) 字节的编码快照（按词表大小选
+    uint8/uint16/uint32），退出上下文（正常、报错都一样）
+    即删除。编码是快照语义：编码完成后原文件再改动不影响
+    本次训练；但若文件在扫描与编码两遍之间被改动（长度变化
+    或出现词表外字符），明确抛 ValueError，不拿错位数据训练。
+    """
+    dtype = (np.uint8 if len(stoi) <= 256
+             else np.uint16 if len(stoi) <= 65536 else np.uint32)
+    fd, tmp = tempfile.mkstemp(prefix="mini-ai-corpus-", suffix=".bin")
+    os.close(fd)
+    try:
+        data = np.memmap(tmp, dtype=dtype, mode="w+", shape=(length,))
+        try:
+            pos = 0
+            for chunk in iter_text_chunks(path, chunk_chars):
+                if pos + len(chunk) > length:
+                    raise ValueError(
+                        f"语料文件 {path} 在扫描与编码之间变长"
+                        f"（扫描时 {length} 字符），拒绝用不一致的"
+                        "数据训练；请确认文件不再变动后重跑")
+                try:
+                    ids = np.array([stoi[c] for c in chunk], dtype=dtype)
+                except KeyError as e:
+                    raise ValueError(
+                        f"语料文件 {path} 在扫描与编码之间出现词表外"
+                        f"字符 {e.args[0]!r}，拒绝用不一致的数据"
+                        "训练；请确认文件不再变动后重跑") from e
+                data[pos:pos + len(chunk)] = ids
+                pos += len(chunk)
+            if pos != length:
+                raise ValueError(
+                    f"语料文件 {path} 在扫描与编码之间变短"
+                    f"（扫描时 {length} 字符，编码时 {pos} 字符），"
+                    "拒绝用不一致的数据训练；请确认文件不再变动后重跑")
+            data.flush()
+            yield data
+        finally:
+            mmap_obj = getattr(data, "_mmap", None)
+            del data
+            if mmap_obj is not None:
+                mmap_obj.close()
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 class Block:
@@ -135,7 +263,8 @@ def _validate_generation_params(seed, gen_tokens, temperature):
 
 
 def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
-                             gen_tokens=300, temperature=0.8):
+                             gen_tokens=300, temperature=0.8,
+                             stream=False, chunk_chars=None):
     """仅生成：加载 GPT checkpoint 生成文本，不训练。
 
     词表映射与模型结构随 checkpoint 恢复，不带 text 也可生成；
@@ -151,13 +280,20 @@ def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
     同样明确报错。不更新参数、不写任何 checkpoint 文件，源
     文件原样不动。
 
+    stream：带 text 核对词表时流式分块扫描（见
+    scan_text_corpus），不把全文读进内存，核对结果与全量读取
+    一致；须同时给 text，chunk_chars 为分块字符数（默认
+    DEFAULT_CHUNK_CHARS，只在 stream 时可给）。
+
     返回 dict：generated / prompt / model / vocab / step /
-    resumed_from / gen_tokens / temperature / seed。
+    resumed_from / gen_tokens / temperature / seed / stream /
+    chunk_chars（生效值，非流式时为 None）。
     """
     from .checkpoint import (CheckpointError, inspect_checkpoint,
                              load_checkpoint)
 
     _validate_generation_params(seed, gen_tokens, temperature)
+    chunk_chars = _validate_stream_params(stream, text, chunk_chars)
     if not resume:
         raise ValueError("仅生成模式须给 resume 指定 checkpoint 路径")
     if prompt is not None and (not isinstance(prompt, str) or not prompt):
@@ -175,11 +311,15 @@ def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
             "--checkpoint 重新保存带完整状态的 checkpoint"
             "（version 2）")
     chars = meta["vocab"]
-    corpus = None
+    corpus_head = ""
     if text:
-        with open(text, encoding="utf-8") as f:
-            corpus = f.read()
-        if sorted(set(corpus)) != chars:
+        if stream:
+            scanned, _, corpus_head = scan_text_corpus(text, chunk_chars)
+        else:
+            with open(text, encoding="utf-8") as f:
+                corpus = f.read()
+            scanned, corpus_head = sorted(set(corpus)), corpus[:17]
+        if scanned != chars:
             raise CheckpointError(
                 "词表映射与当前语料不一致（顺序即 token id），拒绝"
                 "生成造成 id 错位；自定义文本训练的 checkpoint "
@@ -202,8 +342,8 @@ def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
                            vocab=chars)
     chars, stoi = info["vocab"], info["stoi"]
     if prompt is None:
-        if corpus:
-            prompt = corpus[:17]
+        if corpus_head:
+            prompt = corpus_head
         elif set("A neural network ") <= set(chars):
             prompt = "A neural network "
         else:
@@ -228,13 +368,14 @@ def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
     return {"generated": generated, "prompt": prompt, "model": model,
             "vocab": chars, "step": step, "resumed_from": resume,
             "gen_tokens": gen_tokens, "temperature": temperature,
-            "seed": seed}
+            "seed": seed, "stream": stream, "chunk_chars": chunk_chars}
 
 
 def demo_gpt(fast=False, text=None, prompt=None, steps=None,
              checkpoint=None, resume=None, seed=None, gen_tokens=300,
              checkpoint_every=None, generate_only=False,
-             temperature=0.8, checkpoint_keep=None):
+             temperature=0.8, checkpoint_keep=None, stream=False,
+             chunk_chars=None):
     """训练 mini-GPT 并生成文本，可存 checkpoint / 断点续训。
 
     steps：本次运行的训练步数（默认 1000，fast 时 500）。
@@ -276,6 +417,22 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     确定性种子下，分段续训与不间断训练的 loss、生成文本与最终
     参数逐元素一致（学习率按绝对步数衰减，见 _lr_at）。
 
+    stream：大语料流式读取（须同时给 text，默认 False 即旧的
+    全量读入行为）。开启后两遍分块读文件、全文永不进内存：
+    第一遍 scan_text_corpus 只收集词表/长度/开头，第二遍逐块
+    编码进临时文件的 np.memmap（见 _encoded_corpus_memmap），
+    训练按随机下标从 memmap 切 batch。RAM 占用与语料长度无关
+    （词表与单块/batch 除外），代价是临时目录一份每字符
+    1/2/4 字节的编码快照，训练结束或报错中止都自动删除；
+    编码后原文件改动不影响本次训练，两遍之间文件被改动
+    （变长/变短/出现词表外字符）明确报错。抽 batch 的随机数
+    消费与下标分布与全量读取完全相同：同文本/同种子/同步数下
+    loss、生成文本、checkpoint 与续训轨迹逐元素一致，旧
+    checkpoint 可直接流式续训（词表核对结果相同）。
+    chunk_chars：分块字符数（正整数，默认 DEFAULT_CHUNK_CHARS，
+    只在 stream 时可给，单独给明确报错）。generate_only 时
+    stream 同样生效（流式扫描 text 核对词表，仍须给 text）。
+
     generate_only：仅生成模式，须给 resume 指定 checkpoint，
     加载后只生成、不训练（见 generate_from_checkpoint）；与
     steps / checkpoint / checkpoint_every / checkpoint_keep /
@@ -289,10 +446,28 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     checkpoint_every / periodic_checkpoints
     （[{"step": 步数, "path": 路径}, ...]）/ checkpoint_keep /
     pruned_checkpoints（本次按保留策略删除的同格式清单）/
-    generate_only / gen_tokens / temperature；仅生成时另含
+    generate_only / gen_tokens / temperature / stream /
+    chunk_chars（生效值，非流式时为 None）；仅生成时另含
     model / prompt / vocab。seed 未给时训练模式按 0 处理
     （与旧默认一致）。
     """
+    # 流式编码的临时 memmap 由 stack 托管：正常返回、报错中止
+    # 都保证关闭并删除临时文件，不残留
+    with contextlib.ExitStack() as stack:
+        return _demo_gpt_impl(
+            stack, fast=fast, text=text, prompt=prompt, steps=steps,
+            checkpoint=checkpoint, resume=resume, seed=seed,
+            gen_tokens=gen_tokens, checkpoint_every=checkpoint_every,
+            generate_only=generate_only, temperature=temperature,
+            checkpoint_keep=checkpoint_keep, stream=stream,
+            chunk_chars=chunk_chars)
+
+
+def _demo_gpt_impl(stack, fast=False, text=None, prompt=None, steps=None,
+                   checkpoint=None, resume=None, seed=None,
+                   gen_tokens=300, checkpoint_every=None,
+                   generate_only=False, temperature=0.8,
+                   checkpoint_keep=None, stream=False, chunk_chars=None):
     # checkpoint 模块反过来 import 本模块的 GPT，须延迟导入防循环
     from .checkpoint import (CheckpointError, inspect_checkpoint,
                              load_checkpoint, periodic_checkpoint_path,
@@ -302,6 +477,7 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                               or isinstance(steps, bool) or steps < 1):
         raise ValueError(f"steps 必须是正整数，实际 {steps!r}")
     _validate_generation_params(seed, gen_tokens, temperature)
+    chunk_chars = _validate_stream_params(stream, text, chunk_chars)
     if generate_only:
         conflicts = [name for name, given in
                      (("steps", steps is not None),
@@ -319,7 +495,8 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                 "checkpoint 路径")
         result = generate_from_checkpoint(
             resume, text=text, prompt=prompt, seed=seed,
-            gen_tokens=gen_tokens, temperature=temperature)
+            gen_tokens=gen_tokens, temperature=temperature,
+            stream=stream, chunk_chars=chunk_chars)
         step = result["step"]
         return {"start_step": step, "end_step": step, "losses": [],
                 "generated": result["generated"], "checkpoint": None,
@@ -327,6 +504,7 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                 "periodic_checkpoints": [], "checkpoint_keep": None,
                 "pruned_checkpoints": [], "generate_only": True,
                 "gen_tokens": gen_tokens, "temperature": temperature,
+                "stream": stream, "chunk_chars": chunk_chars,
                 "model": result["model"], "prompt": result["prompt"],
                 "vocab": result["vocab"]}
     seed = 0 if seed is None else seed
@@ -366,14 +544,23 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                   f"保留最近 {checkpoint_keep} 个)")
 
     print("=== mini-GPT: 字符级 Transformer ===")
-    if text:
-        with open(text, encoding="utf-8") as f:
-            corpus = f.read()
+    if text and stream:
+        # 第一遍流式扫描只拿词表/长度/开头；编码（第二遍）推迟到
+        # 词表核对与周期存档预检都通过、真正开训前，见下方
+        chars, corpus_len, corpus_head = scan_text_corpus(
+            text, chunk_chars)
+        stoi = {c: i for i, c in enumerate(chars)}
+        data = None
     else:
-        corpus = CORPUS
-    chars = sorted(set(corpus))
-    stoi = {c: i for i, c in enumerate(chars)}
-    data = np.array([stoi[c] for c in corpus])
+        if text:
+            with open(text, encoding="utf-8") as f:
+                corpus = f.read()
+        else:
+            corpus = CORPUS
+        chars = sorted(set(corpus))
+        stoi = {c: i for i, c in enumerate(chars)}
+        corpus_len, corpus_head = len(corpus), corpus[:17]
+        data = np.array([stoi[c] for c in corpus])
     V, B = len(chars), 16
     steps = steps if steps is not None else (500 if fast else 1000)
 
@@ -398,9 +585,9 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                 "续训时须传同一 --text")
         cfg = meta["config"]
         T = cfg["block"]
-        if len(corpus) < 4 * T:
+        if corpus_len < 4 * T:
             raise CheckpointError(
-                f"语料太短 ({len(corpus)} 字符)，checkpoint 的 "
+                f"语料太短 ({corpus_len} 字符)，checkpoint 的 "
                 f"block={T} 至少需要 {4 * T} 字符")
         try:
             model = GPT(cfg["vocab"], block=cfg["block"], d=cfg["d"],
@@ -420,8 +607,8 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
               f"{info['optimizer_state']['t']}, 继续训练 {steps} 步")
     else:
         T = 32
-        if len(corpus) < 4 * T:
-            raise SystemExit(f"文本太短 ({len(corpus)} 字符), 至少需要 {4 * T} 字符")
+        if corpus_len < 4 * T:
+            raise SystemExit(f"文本太短 ({corpus_len} 字符), 至少需要 {4 * T} 字符")
         model = GPT(V, block=T, d=64, heads=4, layers=2, seed=seed)
         opt = Adam(model.params, lr=BASE_LR)
         rng = np.random.default_rng(seed)
@@ -444,12 +631,20 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                 "这些文件")
     periodic_checkpoints = []
     losses = []
-    print(f"语料 {len(corpus)} 字符, 词表 {V}, 参数量 {sum(p.data.size for p in model.params):,}, 训练 {steps} 步 (步数 {start_step + 1}-{end_step})")
+    if data is None:
+        # 第二遍流式编码进临时 memmap（stack 保证退出时删除）；
+        # 到这里词表/长度/周期文件预检都已通过，不白编码
+        data = stack.enter_context(
+            _encoded_corpus_memmap(text, stoi, corpus_len, chunk_chars))
+    print(f"语料 {corpus_len} 字符, 词表 {V}, 参数量 {sum(p.data.size for p in model.params):,}, 训练 {steps} 步 (步数 {start_step + 1}-{end_step})"
+          f"{'（流式分块读取，编码存临时 memmap，全文不进内存）' if stream else ''}")
     t0 = time.time()
     for step in range(start_step + 1, end_step + 1):
         ix = rng.integers(0, len(data) - T - 1, B)
-        xb = np.stack([data[i:i + T] for i in ix])
-        yb = np.stack([data[i + 1:i + T + 1] for i in ix])
+        # astype 只作用于 batch（流式时 memmap 切片是 uint8/16/32，
+        # 转 int64 与全量读取的 data dtype 一致；非流式时无拷贝）
+        xb = np.stack([data[i:i + T] for i in ix]).astype(np.int64, copy=False)
+        yb = np.stack([data[i + 1:i + T + 1] for i in ix]).astype(np.int64, copy=False)
         opt.lr = _lr_at(step)  # 按绝对步数衰减，续训轨迹与不间断一致
         opt.zero_grad()
         loss = cross_entropy(model(xb).reshape(B * T, V), yb.reshape(-1))
@@ -482,8 +677,8 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
         # 结束清理：覆盖不带 checkpoint_every、或本次未触发周期
         # 存档时既有档案超额的情况（带周期存档时此处通常无事可删）
         _prune_periodic()
-    prompt = prompt or ("A neural network " if not text else corpus[:17])
-    prompt = "".join(c for c in prompt if c in stoi) or corpus[:17]
+    prompt = prompt or ("A neural network " if not text else corpus_head)
+    prompt = "".join(c for c in prompt if c in stoi) or corpus_head
     out = model.generate([stoi[c] for c in prompt], gen_tokens,
                          temperature=temperature, seed=rng)
     generated = "".join(chars[i] for i in out)
@@ -498,4 +693,5 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
             "checkpoint_keep": checkpoint_keep,
             "pruned_checkpoints": pruned_checkpoints,
             "generate_only": False, "gen_tokens": gen_tokens,
-            "temperature": temperature}
+            "temperature": temperature, "stream": stream,
+            "chunk_chars": chunk_chars}

@@ -121,6 +121,20 @@ python mini_ai.py gpt --text 我的文章.txt --prompt "你好"
 
 支持中英文 UTF-8 文本（至少 128 个字符）。内置语料只有约 2KB，模型会把原文基本背下来；文本越长，生成越像"创作"而不是"复读"。
 
+大语料加 `--stream` 流式分块读取，全文不进内存：
+
+```bash
+python mini_ai.py gpt --text 大语料.txt --stream
+python mini_ai.py gpt --text 大语料.txt --stream --chunk-chars 8192  # 分块字符数, 默认 65536
+# 续训 / 仅生成核对词表同样可流式
+python mini_ai.py gpt --text 大语料.txt --stream --steps 600 --resume ckpt.npz
+python mini_ai.py gpt --generate-only --resume ckpt.npz --text 大语料.txt --stream
+```
+
+- 两遍分块读文件：第一遍只扫描词表/总长度/开头（`scan_text_corpus()`），第二遍逐块编码进临时文件的 `np.memmap`，训练按随机下标从 memmap 切 batch。RAM 占用与语料长度无关（词表、单块与 batch 除外）；代价是临时目录一份每字符 1/2/4 字节（按词表大小选 uint8/uint16/uint32）的编码快照，训练结束或报错中止都自动删除。`iter_text_chunks()` 可单独逐块读文本。
+- 抽 batch 的随机数消费与全量读取完全相同：同文本/同种子/同步数下 loss、生成文本、checkpoint 与续训轨迹逐元素一致（有端到端测试验证，含极小分块跨块边界）；全量读取训练的旧 checkpoint 可直接流式续训。编码是快照语义，编码完成后原文件改动不影响本次训练；但文件在扫描与编码两遍之间被改动（变长/变短/出现词表外字符）会明确报错，不拿错位数据训练。
+- `--stream` 须同时给 `--text`（内置语料已在内存里），`--chunk-chars`（正整数）只在 `--stream` 时可给，冲突明确报错、不静默忽略。Python API 为 `demo_gpt(text=..., stream=True, chunk_chars=N)`，返回值含 `stream` / `chunk_chars`（生效值，非流式时为 `None`）；默认不给 `--stream` 即旧的全量读入行为。
+
 ## GPT 断点续训（--checkpoint / --checkpoint-every / --checkpoint-keep / --resume）
 
 ```bash
@@ -281,7 +295,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 172 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 184 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 
