@@ -71,6 +71,65 @@ class TestTensorOps(unittest.TestCase):
         np.testing.assert_allclose(s.data, [[0.5, 0.5]])
         self.assertTrue(np.all(np.isfinite(Tensor(np.array([500.0])).tanh().data)))
 
+    def test_transpose_negative_axes_gradient(self):
+        # 负轴与正轴是同一置换, 梯度必须一致 (旧实现 argsort 未归一化,
+        # transpose(-1, 0) 的梯度形状和值都错)
+        w = np.arange(6.0).reshape(3, 2)
+        x = param(np.arange(6.0).reshape(2, 3))
+        (x.transpose(-1, 0) * w).sum().backward()
+        np.testing.assert_allclose(x.grad, w.T)
+        y = param(np.arange(24.0).reshape(2, 3, 4))
+        w3 = np.arange(24.0).reshape(4, 2, 3)
+        (y.transpose(-1, 0, -2) * w3).sum().backward()
+        np.testing.assert_allclose(y.grad, w3.transpose(1, 2, 0))
+
+    def test_transpose_tuple_and_list_form(self):
+        # NumPy 允许 transpose((1, 0)) / transpose([1, 0]), Tensor 应一致
+        for axes in ((1, 0), [1, 0], (-1, 0)):
+            x = param(np.arange(6.0).reshape(2, 3))
+            out = x.transpose(axes)
+            np.testing.assert_allclose(out.data, x.data.T)
+            out.sum().backward()
+            np.testing.assert_allclose(x.grad, np.ones((2, 3)))
+        self.assertTrue(gradcheck(
+            "transpose-neg", lambda a: a.transpose(-1, 0, -2), (2, 3, 4)))
+
+    def test_transpose_invalid_axes_rejected(self):
+        x = Tensor(np.zeros((2, 3)))
+        with self.assertRaises((ValueError, TypeError)):
+            x.transpose(0, 0)      # 重复轴
+        with self.assertRaises((ValueError, TypeError)):
+            x.transpose(0, 2)      # 越界轴
+        with self.assertRaises((ValueError, TypeError)):
+            x.transpose(0)         # 轴数不足
+        with self.assertRaises((ValueError, TypeError)):
+            x.transpose(())        # 空元组不是"无参逆序"
+        # 无参逆序与标量 transpose 仍须可用
+        np.testing.assert_allclose(
+            Tensor(np.arange(6.0).reshape(2, 3)).transpose().data,
+            np.arange(6.0).reshape(2, 3).T)
+        self.assertEqual(float(Tensor(np.array(3.0)).transpose().data), 3.0)
+
+    def test_list_fancy_index_duplicate_gradient_accumulates(self):
+        # 列表花式索引与 ndarray 索引等价: 重复位置的梯度要累加,
+        # 不能被后一次赋值覆盖 (旧实现只认 ndarray, 列表走赋值分支)
+        x = param(np.zeros((3, 2)))
+        x[[0, 0, 2]].sum().backward()
+        np.testing.assert_allclose(x.grad, [[2.0, 2.0], [0.0, 0.0], [1.0, 1.0]])
+        self.assertTrue(gradcheck(
+            "list-idx", lambda a: a[[2, 0, 2]], (4, 3)))
+
+    def test_tuple_list_index_and_basic_index_gradients(self):
+        x = param(np.zeros((3, 2)))
+        x[([0, 0], [1, 1])].sum().backward()
+        np.testing.assert_allclose(x.grad, [[0.0, 2.0], [0.0, 0.0], [0.0, 0.0]])
+        # 切片/布尔掩码/newaxis 等基本索引在统一累加后仍须正确
+        y = param(np.zeros((3, 2)))
+        (y[1:].sum() + y[np.array([True, False, True])].sum()
+         + y[None].sum()).backward()
+        np.testing.assert_allclose(
+            y.grad, [[2.0, 2.0], [2.0, 2.0], [3.0, 3.0]])
+
     def test_gelu_at_zero(self):
         self.assertAlmostEqual(float(gelu(Tensor(np.array([0.0]))).data[0]), 0.0)
 

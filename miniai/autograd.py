@@ -146,20 +146,25 @@ class Tensor:
         return Tensor(self.data.reshape(shape), (self,), lambda g: self._acc(g.reshape(old)))
 
     def transpose(self, *axes):
-        axes = axes or tuple(range(self.data.ndim))[::-1]
-        inv = tuple(np.argsort(axes))
-        return Tensor(self.data.transpose(axes), (self,), lambda g: self._acc(g.transpose(inv)))
+        # 与 NumPy 一致: transpose(1, 0) 与 transpose((1, 0)) 都行,
+        # 不给轴时逆序; 负轴先归一化再求逆置换, 否则 argsort([-1, 0])
+        # 给出的不是逆置换, 梯度形状和值都会错.
+        if not axes:
+            axes = tuple(range(self.data.ndim))[::-1]
+        elif len(axes) == 1 and isinstance(axes[0], (tuple, list, np.ndarray)):
+            axes = tuple(axes[0])
+        out = self.data.transpose(axes)   # 重复/越界/轴数不足在此报错
+        norm = tuple(a + self.data.ndim if a < 0 else a for a in axes)
+        inv = tuple(np.argsort(norm))
+        return Tensor(out, (self,), lambda g: self._acc(g.transpose(inv)))
 
     def __getitem__(self, idx):
-        fancy = isinstance(idx, np.ndarray) or (
-            isinstance(idx, tuple) and any(isinstance(i, np.ndarray) for i in idx))
-
         def bw(g):
             full = np.zeros_like(self.data)
-            if fancy:
-                np.add.at(full, idx, g)   # 重复索引时梯度要累加 (Embedding 需要)
-            else:
-                full[idx] = g
+            # 一律用 add.at 累加: 花式索引 (ndarray/列表, 含元组内嵌
+            # 列表) 重复位置的梯度必须累加而非覆盖 (Embedding 需要);
+            # 切片/布尔掩码/newaxis 等基本索引下 add.at 与赋值等价.
+            np.add.at(full, idx, g)
             self._acc(full)
         return Tensor(self.data[idx], (self,), bw)
 
