@@ -30,6 +30,52 @@ class TestAdam(unittest.TestCase):
         opt.zero_grad()
         self.assertIsNone(p.grad)
 
+    def test_rejects_duplicate_and_non_tensor_params(self):
+        # 同一参数出现两次会被 step 更新两遍 (一步走两倍), 必须拒绝
+        p = param(np.zeros(1))
+        with self.assertRaises(ValueError):
+            Adam([p, p])
+        with self.assertRaises(TypeError):
+            Adam([np.zeros(1)])
+
+    def test_rejects_bool_and_array_hyperparams(self):
+        p = param(np.zeros(1))
+        for kw in ({"lr": True}, {"b1": np.array([0.9])},
+                   {"eps": "1e-8"}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                Adam([p], **kw)
+
+    def test_step_rejects_wrong_shape_grad_without_mutating(self):
+        # (3,) / 标量梯度对 (2,3) 参数本会被广播静默更新全部元素
+        for bad_grad in (np.ones(3), np.array(1.0), [1.0, 2.0, 3.0]):
+            p = param(np.ones((2, 3)))
+            opt = Adam([p], lr=0.1)
+            p.grad = bad_grad
+            with self.assertRaises(ValueError, msg=repr(bad_grad)):
+                opt.step()
+            np.testing.assert_allclose(p.data, np.ones((2, 3)))
+            self.assertEqual(opt.t, 0)
+            np.testing.assert_allclose(opt.m[0], np.zeros((2, 3)))
+
+    def test_step_error_does_not_partially_update_earlier_params(self):
+        a, b = param(np.array([1.0])), param(np.ones((2, 3)))
+        a.grad = np.ones(1)
+        b.grad = np.ones(4)  # 不可广播: 旧实现先更新 a、t 已 +1 才报错
+        opt = Adam([a, b], lr=0.1)
+        with self.assertRaises(ValueError):
+            opt.step()
+        np.testing.assert_allclose(a.data, [1.0])
+        self.assertEqual(opt.t, 0)
+
+    def test_step_rejects_nonfinite_grad_without_mutating(self):
+        p = param(np.array([1.0]))
+        p.grad = np.array([np.inf])
+        opt = Adam([p], lr=0.1)
+        with self.assertRaises(ValueError):
+            opt.step()
+        np.testing.assert_allclose(p.data, [1.0])
+        self.assertEqual(opt.t, 0)
+
     def test_minimizes_quadratic(self):
         p = param(np.array([3.0]))
         opt = Adam([p], lr=0.1)
@@ -53,6 +99,27 @@ class TestClipGrad(unittest.TestCase):
         p.grad = np.array([3.0, 4.0])
         with self.assertRaises(ValueError):
             clip_grad([p], -1.0)
+
+    def test_rejects_duplicate_params(self):
+        # 重复参数会让范数重复计数且缩放两遍: 范数 5 裁到 2.5
+        # 旧实现实际得到 0.625, 必须拒绝而不是静默算错
+        p = param(np.zeros(2))
+        p.grad = np.array([3.0, 4.0])
+        with self.assertRaises(ValueError):
+            clip_grad([p, p], 2.5)
+        np.testing.assert_allclose(p.grad, [3.0, 4.0])
+
+    def test_rejects_wrong_shape_and_nonfinite_grads_unchanged(self):
+        p = param(np.ones((2, 3)))
+        for bad_grad in (np.ones(3), np.full((2, 3), np.inf)):
+            p.grad = bad_grad.copy()
+            with self.assertRaises(ValueError):
+                clip_grad([p], 1.0)
+            np.testing.assert_allclose(p.grad, bad_grad)
+        p.grad = np.ones((2, 3))
+        for bad_norm in (True, np.array([1.0]), "1.0"):
+            with self.assertRaises(ValueError, msg=repr(bad_norm)):
+                clip_grad([p], bad_norm)
 
     def test_zero_max_norm_zeroes_grads_and_empty_ok(self):
         p = param(np.zeros(2))
