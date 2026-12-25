@@ -28,6 +28,7 @@ CheckpointError，目标对象保持原样，不做 dtype 转换。
 import json
 import math
 import os
+import stat
 import tempfile
 import zipfile
 
@@ -229,6 +230,118 @@ def periodic_checkpoint_path(path, step):
         raise ValueError(f"checkpoint 路径必须是非空字符串，实际 {path!r}")
     root, ext = os.path.splitext(path)
     return f"{root}.step{step:06d}{ext}"
+
+
+def _periodic_step_of_name(stem, ext, name):
+    """name 是 stem/ext 派生的规范周期文件名时返回其步数，否则 None。
+
+    规范形式与 periodic_checkpoint_path 生成的完全一致：
+    <stem>.step<六位零填充步数><ext>（步数超六位不截断、至少 1）。
+    ckpt.step2.npz（未零填充）、ckpt.step000000.npz（步数 0）、
+    带额外后缀或换了 stem/ext 的名字都不是本工具生成的周期档案。
+    """
+    prefix = f"{stem}.step"
+    if not name.startswith(prefix):
+        return None
+    rest = name[len(prefix):]
+    if ext:
+        if not rest.endswith(ext):
+            return None
+        digits = rest[:-len(ext)]
+    else:
+        digits = rest
+    if len(digits) < 6 or not digits.isascii() or not digits.isdigit():
+        return None
+    step = int(digits)
+    if step < 1 or f"{step:06d}" != digits:
+        return None
+    return step
+
+
+def list_periodic_checkpoints(path):
+    """列出基础路径 path 的周期档案，按步数升序返回。
+
+    只看 path 所在目录（不递归），只认规范命名
+    <stem>.step<六位步数><ext> 且为普通文件的条目：最终
+    checkpoint 本身、其他 stem/ext 的文件、未零填充的名字、
+    同名目录与符号链接都不算周期档案。返回
+    [{"step": 步数, "path": 路径}, ...]，路径与 path 同为
+    相对或绝对形式。目录不存在时返回 []（尚无任何档案）；
+    目录不可读等其他 OSError 原样抛出，不假装没有档案。
+    """
+    path = os.fspath(path)
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"checkpoint 路径必须是非空字符串，实际 {path!r}")
+    directory = os.path.dirname(path)
+    stem, ext = os.path.splitext(os.path.basename(path))
+    if not stem:
+        raise ValueError(f"checkpoint 路径缺少文件名，实际 {path!r}")
+    try:
+        names = os.listdir(directory or ".")
+    except FileNotFoundError:
+        return []
+    found = []
+    for name in names:
+        step = _periodic_step_of_name(stem, ext, name)
+        if step is None:
+            continue
+        candidate = os.path.join(directory, name) if directory else name
+        try:
+            mode = os.lstat(candidate).st_mode
+        except FileNotFoundError:
+            continue  # 列目录后已被别的进程删掉
+        if not stat.S_ISREG(mode):
+            continue  # 符号链接/目录等不是档案文件，绝不动它
+        found.append({"step": step, "path": candidate})
+    found.sort(key=lambda item: item["step"])
+    return found
+
+
+def prune_periodic_checkpoints(path, keep):
+    """周期档案保留策略：只保留步数最大的 keep 个，删除其余。
+
+    keep 必须是正整数（至少保留 1 个，不提供「删光」语义）。
+    删除对象严格限于 list_periodic_checkpoints 认定的规范命名
+    普通文件（同目录、不递归、不跟随符号链接），最终 checkpoint
+    与其他任何文件都不会被删；删除前逐个复核仍是普通文件。
+    按步数而非修改时间判定新旧（复制/触碰文件不改变保留结果）。
+    注意这是按命名规则判定、不校验文件内容：不要把其他文件
+    存成 <stem>.step<六位步数><ext> 的名字。
+
+    返回已删除的 [{"step": 步数, "path": 路径}, ...]（步数升序）。
+    个别文件删除失败时继续尝试其余文件，最后抛 CheckpointError
+    列明失败路径与原因及已删除清单，不静默吞掉；文件在删除前
+    已被别的进程删掉视为目标达成，不报错。
+    """
+    if not _is_int(keep) or keep < 1:
+        raise ValueError(
+            f"keep 必须是正整数（保留最近 keep 个周期档案），实际 {keep!r}")
+    archives = list_periodic_checkpoints(path)
+    excess = archives[:-keep] if len(archives) > keep else []
+    base_abs = os.path.abspath(os.fspath(path))
+    deleted, failures = [], []
+    for item in excess:
+        candidate = item["path"]
+        if os.path.abspath(candidate) == base_abs:
+            continue  # 绝不删基础路径本身（命名规则下本就不会命中）
+        try:
+            if not stat.S_ISREG(os.lstat(candidate).st_mode):
+                failures.append((candidate, "已不是普通文件，未删除"))
+                continue
+            os.unlink(candidate)
+        except FileNotFoundError:
+            continue  # 已被别的进程删掉，目标达成
+        except OSError as e:
+            failures.append((candidate, str(e)))
+        else:
+            deleted.append(item)
+    if failures:
+        detail = "; ".join(f"{p}: {why}" for p, why in failures)
+        raise CheckpointError(
+            f"周期 checkpoint 保留策略删除失败（保留最近 {keep} 个）: "
+            f"{detail}；已删除 {[d['path'] for d in deleted]}；"
+            "未删除的文件仍在原处，请处理后重跑或手动清理")
+    return deleted
 
 
 def save_weights(model, path):

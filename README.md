@@ -33,6 +33,7 @@ python mini_ai.py gpt              # 迷你 GPT（约 1 分钟）
 python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz   # 训练 400 步并存 checkpoint
 python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
 python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存周期档案
+python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200 --checkpoint-keep 3  # 只保留最近 3 个周期档案
 python mini_ai.py gpt --generate-only --resume ckpt.npz --prompt "A neural"  # 仅生成，不训练
 python mini_ai.py selftest         # 梯度检验
 python mini_ai.py viz              # 训练曲线+决策边界 SVG/HTML 报告 (viz-out/)
@@ -120,7 +121,7 @@ python mini_ai.py gpt --text 我的文章.txt --prompt "你好"
 
 支持中英文 UTF-8 文本（至少 128 个字符）。内置语料只有约 2KB，模型会把原文基本背下来；文本越长，生成越像"创作"而不是"复读"。
 
-## GPT 断点续训（--checkpoint / --checkpoint-every / --resume）
+## GPT 断点续训（--checkpoint / --checkpoint-every / --checkpoint-keep / --resume）
 
 ```bash
 python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz
@@ -128,6 +129,8 @@ python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz
 python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz
 # 周期存档：每 200 步（绝对步数）另存 ckpt.step000200.npz 等派生文件
 python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200
+# 保留策略：只保留最近 3 个周期档案，超出删除最旧（默认不删除）
+python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200 --checkpoint-keep 3
 # 中途被杀时可从最近的周期档案继续
 python mini_ai.py gpt --steps 400 --resume ckpt.step000600.npz --checkpoint ckpt.npz
 # 自定义文本同理，续训时须传同一 --text（词表必须一致）
@@ -160,11 +163,29 @@ python mini_ai.py gpt --text 我的文章.txt --steps 600 --resume ckpt.npz
   都可直接 `--resume`，续训结果与不间断训练等价（有端到端
   测试验证）。周期保存失败（如磁盘满）立即中止并以非零退出，
   更早的周期文件完好可续训，不假装训练完成。
+- `--checkpoint-keep N`（正整数，须同时给 `--checkpoint`，默认
+  不给即**不删除任何档案**）是周期档案保留策略：每次周期存档
+  后、以及训练结束最终 checkpoint 保存后各清理一次，只保留
+  步数最大的 N 个规范命名周期档案（`<stem>.step<六位步数><ext>`），
+  超出删除最旧，删除时逐个打印。既有档案同样计入 N；不带
+  `--checkpoint-every` 时在训练结束清理既有档案。只删
+  `--checkpoint` 同目录下规范命名的普通文件（按步数而非修改
+  时间判定新旧，不校验内容，所以别把其他文件存成这个命名
+  规则）：最终 checkpoint 本身、其他文件、未零填充的名字、
+  同名目录与符号链接永不删除。删除失败明确报错并以非零退出
+  （训练中清理失败则中止、刚存的周期档案完好；结束清理失败
+  时最终 checkpoint 已保存），不静默忽略。`--resume` 源若恰是
+  同基础路径的周期档案且不在最近 N 个内，也会被删（状态已
+  加载，且删除只发生在更新的档案落盘之后，始终留有可续训
+  文件）。Python API 为 `demo_gpt(checkpoint_keep=N)`，或单独
+  调用 `prune_periodic_checkpoints(path, keep)` /
+  `list_periodic_checkpoints(path)`。
 - 词表与当前语料不一致、文件损坏或不存在、旧 version 1 纯权重
   文件（无优化器/词表/步数/随机数状态）都会明确报错并以非零
   退出码结束，不会假装续训成功。
 - 限制：不带 `--checkpoint-every` 时只在本次训练结束时保存，
-  中途杀进程会丢本次进度；周期档案不会自动清理，间隔太小会
+  中途杀进程会丢本次进度；周期档案默认不自动清理（给
+  `--checkpoint-keep N` 才按保留策略删最旧），间隔太小会
   产生很多文件（每个约含全部权重与 Adam 状态）。演示的 base
   学习率固定为 5e-3，续训时按绝对步数重新计算，不沿用文件里
   保存的 lr 值。
@@ -180,8 +201,9 @@ python mini_ai.py gpt --generate-only --resume ckpt.npz --text 我的文章.txt 
 ```
 
 - `--generate-only` 须同时给 `--resume` 指定要加载的 checkpoint；
-  与 `--steps` / `--checkpoint` / `--checkpoint-every` / `--fast`
-  同时出现会明确报错，不静默忽略。源 checkpoint 文件原样不动。
+  与 `--steps` / `--checkpoint` / `--checkpoint-every` /
+  `--checkpoint-keep` / `--fast` 同时出现会明确报错，不静默
+  忽略。源 checkpoint 文件原样不动。
 - 词表映射与模型结构随 checkpoint 恢复，不带 `--text` 也能生成；
   带 `--text` 时其词表必须与 checkpoint 完全一致。`--prompt`
   的每个字符都须在词表内，含词表外字符明确报错、不静默删字；
@@ -259,7 +281,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 157 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 172 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 
