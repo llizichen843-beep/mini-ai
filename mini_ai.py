@@ -16,6 +16,7 @@
   python mini_ai.py gpt --steps 400 --checkpoint ckpt.npz  # 训练 400 步并存 checkpoint
   python mini_ai.py gpt --steps 600 --resume ckpt.npz --checkpoint ckpt.npz  # 断点续训
   python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200  # 每 200 步另存 ckpt.step000200.npz 等
+  python mini_ai.py gpt --steps 1000 --checkpoint ckpt.npz --checkpoint-every 200 --checkpoint-keep 3  # 只保留最近 3 个周期档案
   python mini_ai.py gpt --generate-only --resume ckpt.npz --prompt "A neural"  # 仅生成: 加载 checkpoint 只生成, 不训练
 
 依赖: pip install numpy   (需要 numpy >= 1.20)
@@ -54,9 +55,11 @@ def main():
     ap.add_argument("--checkpoint", help="gpt 演示: 训练结束后保存 checkpoint 到该路径 (含 Adam 状态/词表/步数/随机数状态)")
     ap.add_argument("--checkpoint-every", type=int,
                     help="gpt 演示: 训练中每 N 步 (绝对步数) 另存周期 checkpoint 到派生文件 <stem>.step<步数><ext>, 不覆盖已有文件; 须同时给 --checkpoint")
+    ap.add_argument("--checkpoint-keep", type=int,
+                    help="gpt 演示: 周期档案保留策略, 只保留步数最大的 N 个规范命名周期档案, 超出删除最旧 (含既有档案); 默认不删除; 须同时给 --checkpoint")
     ap.add_argument("--resume", help="gpt 演示: 从 checkpoint 恢复并继续训练 --steps 步; --generate-only 时为要加载生成的 checkpoint")
     ap.add_argument("--generate-only", action="store_true",
-                    help="gpt 演示: 仅生成模式, 须同时给 --resume 加载 checkpoint, 只生成不训练、不写 checkpoint; 与 --steps/--checkpoint/--checkpoint-every/--fast 冲突")
+                    help="gpt 演示: 仅生成模式, 须同时给 --resume 加载 checkpoint, 只生成不训练、不写 checkpoint; 与 --steps/--checkpoint/--checkpoint-every/--checkpoint-keep/--fast 冲突")
     ap.add_argument("--gen-tokens", type=int,
                     help="gpt 演示: 生成字符数 (非负整数, 默认 300)")
     ap.add_argument("--temperature", type=float,
@@ -74,9 +77,10 @@ def main():
     if (args.steps is not None or args.seed is not None
             or args.checkpoint or args.resume
             or args.checkpoint_every is not None
+            or args.checkpoint_keep is not None
             or args.generate_only or args.gen_tokens is not None
             or args.temperature is not None) and "gpt" not in names:
-        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--resume/--generate-only/--gen-tokens/--temperature 只对 gpt 演示有效")
+        ap.error("--steps/--seed/--checkpoint/--checkpoint-every/--checkpoint-keep/--resume/--generate-only/--gen-tokens/--temperature 只对 gpt 演示有效")
     if args.gen_tokens is not None and args.gen_tokens < 0:
         ap.error(f"--gen-tokens 必须是非负整数, 实际 {args.gen_tokens}")
     if args.temperature is not None and (
@@ -90,6 +94,8 @@ def main():
                       ("--checkpoint", bool(args.checkpoint)),
                       ("--checkpoint-every",
                        args.checkpoint_every is not None),
+                      ("--checkpoint-keep",
+                       args.checkpoint_keep is not None),
                       ("--fast", args.fast)) if given]
         if conflicts:
             ap.error(f"--generate-only（仅生成, 不训练、不写 checkpoint）"
@@ -100,6 +106,10 @@ def main():
         ap.error(f"--checkpoint-every 必须是正整数, 实际 {args.checkpoint_every}")
     if args.checkpoint_every is not None and not args.checkpoint:
         ap.error("--checkpoint-every 须同时给 --checkpoint 作为基础路径 (周期文件由它派生)")
+    if args.checkpoint_keep is not None and args.checkpoint_keep < 1:
+        ap.error(f"--checkpoint-keep 必须是正整数 (保留最近 N 个周期档案), 实际 {args.checkpoint_keep}")
+    if args.checkpoint_keep is not None and not args.checkpoint:
+        ap.error("--checkpoint-keep 须同时给 --checkpoint 作为基础路径 (周期档案由它派生命名)")
     if args.seed is not None and args.seed < 0:
         ap.error(f"--seed 必须是非负整数, 实际 {args.seed}")
     if args.out and not ({"viz", "weights"} & set(names)):
@@ -109,6 +119,7 @@ def main():
         kwargs = ({'text': args.text, 'prompt': args.prompt,
                    'steps': args.steps, 'checkpoint': args.checkpoint,
                    'checkpoint_every': args.checkpoint_every,
+                   'checkpoint_keep': args.checkpoint_keep,
                    'resume': args.resume, 'seed': args.seed,
                    'generate_only': args.generate_only,
                    'gen_tokens': (300 if args.gen_tokens is None
@@ -122,6 +133,7 @@ def main():
         except (CheckpointError, ValueError, OSError) as e:
             # checkpoint 损坏/词表不一致/旧 v1 缺状态/文件不存在/
             # 周期文件已存在/存档写失败 (磁盘满等 OSError)/
+            # 保留策略删除失败 (CheckpointError)/
             # 仅生成 prompt 含词表外字符等校验错误 (ValueError):
             # 明确报错并以非零退出, 不假装成功, 也不甩 traceback
             print(f"错误: {e}", file=sys.stderr)

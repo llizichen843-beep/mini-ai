@@ -234,7 +234,7 @@ def generate_from_checkpoint(resume, text=None, prompt=None, seed=None,
 def demo_gpt(fast=False, text=None, prompt=None, steps=None,
              checkpoint=None, resume=None, seed=None, gen_tokens=300,
              checkpoint_every=None, generate_only=False,
-             temperature=0.8):
+             temperature=0.8, checkpoint_keep=None):
     """训练 mini-GPT 并生成文本，可存 checkpoint / 断点续训。
 
     steps：本次运行的训练步数（默认 1000，fast 时 500）。
@@ -251,6 +251,20 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
     resume，不假装训练完成。存档只读随机数状态、不消费随机数，
     不改变训练轨迹。结束步恰逢周期时周期档案与最终 checkpoint
     并存（内容一致）；本次步数内没有倍数则只存最终文件。
+    checkpoint_keep：周期档案保留策略（正整数，须同时给
+    checkpoint，默认 None 即不删除任何档案，与旧行为一致）。
+    给定后，每次周期存档后、以及训练结束最终 checkpoint 保存后，
+    各执行一次 prune_periodic_checkpoints(checkpoint, keep)：
+    只保留步数最大的 keep 个规范命名周期档案，超出者删除最旧
+    （含本次运行前已存在的同名规则档案；不带 checkpoint_every
+    时则在训练结束时清理既有档案）。最终 checkpoint 本身、
+    其他文件、同名目录与符号链接永不删除。删除失败立即抛
+    CheckpointError 中止（周期存档后失败则训练中止、更早档案
+    与刚存的周期档案完好；结束清理失败时最终 checkpoint 已
+    保存），不静默忽略。注意 resume 源若恰是同基础路径的周期
+    档案且步数不在最近 keep 个内，也会被删（状态已加载进
+    内存，且删除只发生在更新的周期档案或最终文件落盘之后，
+    始终留有可续训文件）。保留策略不改变训练轨迹。
     resume：从 checkpoint 恢复上述全部状态后继续训练 steps 步；
     语料词表必须与 checkpoint 中的词表映射完全一致（自定义文本
     续训须传同一 --text），旧 version 1 纯权重文件、文件损坏、
@@ -264,23 +278,25 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
 
     generate_only：仅生成模式，须给 resume 指定 checkpoint，
     加载后只生成、不训练（见 generate_from_checkpoint）；与
-    steps / checkpoint / checkpoint_every / fast 冲突时明确
-    报错，不静默忽略。此时 seed 未给则恢复 checkpoint 的
-    随机数状态，给定则用它生成。temperature 为生成温度
-    （正有限数，默认 0.8，训练模式同样生效），gen_tokens 为
-    生成字符数（非负整数，默认 300）。
+    steps / checkpoint / checkpoint_every / checkpoint_keep /
+    fast 冲突时明确报错，不静默忽略。此时 seed 未给则恢复
+    checkpoint 的随机数状态，给定则用它生成。temperature 为
+    生成温度（正有限数，默认 0.8，训练模式同样生效），
+    gen_tokens 为生成字符数（非负整数，默认 300）。
 
     返回 dict：start_step / end_step / losses（本次每步，
     仅生成时为空）/ generated / checkpoint / resumed_from /
     checkpoint_every / periodic_checkpoints
-    （[{"step": 步数, "path": 路径}, ...]）/ generate_only /
-    gen_tokens / temperature；仅生成时另含 model / prompt /
-    vocab。seed 未给时训练模式按 0 处理（与旧默认一致）。
+    （[{"step": 步数, "path": 路径}, ...]）/ checkpoint_keep /
+    pruned_checkpoints（本次按保留策略删除的同格式清单）/
+    generate_only / gen_tokens / temperature；仅生成时另含
+    model / prompt / vocab。seed 未给时训练模式按 0 处理
+    （与旧默认一致）。
     """
     # checkpoint 模块反过来 import 本模块的 GPT，须延迟导入防循环
     from .checkpoint import (CheckpointError, inspect_checkpoint,
                              load_checkpoint, periodic_checkpoint_path,
-                             save_checkpoint)
+                             prune_periodic_checkpoints, save_checkpoint)
 
     if steps is not None and (not isinstance(steps, int)
                               or isinstance(steps, bool) or steps < 1):
@@ -291,6 +307,7 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
                      (("steps", steps is not None),
                       ("checkpoint", bool(checkpoint)),
                       ("checkpoint_every", checkpoint_every is not None),
+                      ("checkpoint_keep", checkpoint_keep is not None),
                       ("fast", bool(fast))) if given]
         if conflicts:
             raise ValueError(
@@ -307,7 +324,8 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
         return {"start_step": step, "end_step": step, "losses": [],
                 "generated": result["generated"], "checkpoint": None,
                 "resumed_from": resume, "checkpoint_every": None,
-                "periodic_checkpoints": [], "generate_only": True,
+                "periodic_checkpoints": [], "checkpoint_keep": None,
+                "pruned_checkpoints": [], "generate_only": True,
                 "gen_tokens": gen_tokens, "temperature": temperature,
                 "model": result["model"], "prompt": result["prompt"],
                 "vocab": result["vocab"]}
@@ -322,6 +340,31 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
             raise ValueError(
                 "checkpoint_every 须同时给 checkpoint 作为基础路径"
                 "（周期文件由它派生）")
+    if checkpoint_keep is not None:
+        if not isinstance(checkpoint_keep, int) \
+                or isinstance(checkpoint_keep, bool) \
+                or checkpoint_keep < 1:
+            raise ValueError(
+                f"checkpoint_keep 必须是正整数（保留最近 "
+                f"checkpoint_keep 个周期档案），实际 {checkpoint_keep!r}")
+        if not checkpoint:
+            raise ValueError(
+                "checkpoint_keep 须同时给 checkpoint 作为基础路径"
+                "（周期档案由它派生命名）")
+    pruned_checkpoints = []
+
+    def _prune_periodic():
+        # 保留策略清理：删除失败抛 CheckpointError 明确中止，
+        # 不静默忽略（见 checkpoint_keep 说明）
+        if checkpoint_keep is None:
+            return
+        for item in prune_periodic_checkpoints(checkpoint,
+                                               checkpoint_keep):
+            pruned_checkpoints.append(item)
+            print(f"周期 checkpoint 保留策略: 已删除旧档案 "
+                  f"{item['path']} (步数 {item['step']}, "
+                  f"保留最近 {checkpoint_keep} 个)")
+
     print("=== mini-GPT: 字符级 Transformer ===")
     if text:
         with open(text, encoding="utf-8") as f:
@@ -426,6 +469,7 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
             periodic_checkpoints.append({"step": step, "path": path})
             print(f"周期 checkpoint 已保存到 {path} (步数 {step}; "
                   f"用 --resume {path} 继续训练)")
+            _prune_periodic()
         if step == start_step + 1 or step % 100 == 0 or step == end_step:
             print(f"step {step:4d}  loss {losses[-1]:.3f}  ({time.time() - t0:.0f}s)")
     print("loss 曲线:", sparkline(losses[::max(1, steps // 50)]))
@@ -435,6 +479,9 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
         print(f"checkpoint 已保存到 {checkpoint} (步数 {end_step}, "
               f"含 Adam 状态/词表映射/随机数状态; "
               f"用 --resume {checkpoint} 继续训练)")
+        # 结束清理：覆盖不带 checkpoint_every、或本次未触发周期
+        # 存档时既有档案超额的情况（带周期存档时此处通常无事可删）
+        _prune_periodic()
     prompt = prompt or ("A neural network " if not text else corpus[:17])
     prompt = "".join(c for c in prompt if c in stoi) or corpus[:17]
     out = model.generate([stoi[c] for c in prompt], gen_tokens,
@@ -448,5 +495,7 @@ def demo_gpt(fast=False, text=None, prompt=None, steps=None,
             "checkpoint": checkpoint, "resumed_from": resume,
             "checkpoint_every": checkpoint_every,
             "periodic_checkpoints": periodic_checkpoints,
+            "checkpoint_keep": checkpoint_keep,
+            "pruned_checkpoints": pruned_checkpoints,
             "generate_only": False, "gen_tokens": gen_tokens,
             "temperature": temperature}

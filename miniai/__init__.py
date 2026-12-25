@@ -11,9 +11,10 @@
 """
 from .autograd import Tensor, conv2d, cross_entropy, gelu, max_pool2, param
 from .checkpoint import (CheckpointError, demo_weights, inspect_checkpoint,
-                         inspect_weights, load_checkpoint, load_model,
-                         load_weights, named_parameters,
-                         periodic_checkpoint_path, save_checkpoint,
+                         inspect_weights, list_periodic_checkpoints,
+                         load_checkpoint, load_model, load_weights,
+                         named_parameters, periodic_checkpoint_path,
+                         prune_periodic_checkpoints, save_checkpoint,
                          save_weights)
 from .cnn import CNN, demo_cnn, make_shapes
 from .demos import demo_kmeans, demo_mlp, gradcheck, selftest
@@ -35,5 +36,6 @@ __all__ = [
     "CheckpointError", "named_parameters", "save_weights", "load_weights",
     "load_model", "inspect_weights", "demo_weights",
     "save_checkpoint", "load_checkpoint", "inspect_checkpoint",
-    "periodic_checkpoint_path",
+    "periodic_checkpoint_path", "list_periodic_checkpoints",
+    "prune_periodic_checkpoints",
 ]
