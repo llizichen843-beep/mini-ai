@@ -288,10 +288,16 @@ class TestSaveValidation(ResumeCase):
         with self.assertRaises(CheckpointError):
             save_checkpoint(model, self.path,
                             optimizer=Adam(foreign.params))
+        # 重复参数现在 Adam 构造时就拒绝; 事后篡改 opt.p 绕过
+        # 构造校验时, 保存层仍须拒绝
+        with self.assertRaises(ValueError):
+            Adam([model.params[0], model.params[0]])
+        opt = Adam([model.params[0]])
+        opt.p.append(model.params[0])
+        opt.m.append(opt.m[0].copy())
+        opt.v.append(opt.v[0].copy())
         with self.assertRaises(CheckpointError):
-            save_checkpoint(model, self.path,
-                            optimizer=Adam([model.params[0],
-                                            model.params[0]]))
+            save_checkpoint(model, self.path, optimizer=opt)
 
     def test_wrong_argument_types_and_step(self):
         model = MLP([2, 3], seed=0)

@@ -15,20 +15,88 @@ def _positive_int(value, name):
     return int(value)
 
 
+def _finite_scalar(value, name):
+    """超参须为有限标量数: bool/数组/字符串不静默当数字用."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float, np.integer, np.floating)) \
+            or not math.isfinite(float(value)):
+        raise ValueError(f"{name} 必须是有限数, 实际 {value!r}")
+    return float(value)
+
+
+def _validate_params(params, owner):
+    """物化参数列表并校验: 须为 Tensor 且同一对象不重复出现.
+
+    重复参数在 Adam 里会被更新两遍、在 clip_grad 里会让范数
+    重复计数且缩放两遍, 都是静默算错 (checkpoint 保存时本就
+    拒绝重复的优化器参数), 在源头直接拒绝.
+    """
+    params = list(params)  # 生成器也要能用: 先物化, 否则 step 时已被消费完
+    seen = set()
+    for p in params:
+        if not isinstance(p, Tensor):
+            raise TypeError(
+                f"{owner} 参数必须是 Tensor, 实际 {type(p).__name__}")
+        if id(p) in seen:
+            raise ValueError(f"{owner} 参数重复: 同一 Tensor 出现多次")
+        seen.add(id(p))
+    return params
+
+
+def _check_grads(params, owner):
+    """更新/缩放前一次性校验全部梯度, 任一不合规都不动任何参数.
+
+    梯度形状必须与参数完全一致: (3,) 或标量梯度对 (2,3) 参数
+    本会被 NumPy 广播静默更新全部元素; 不可广播的形状则会让
+    前面的参数先被更新、报错后重试又重复更新. 非有限梯度
+    同理拒绝, 不把 NaN/Inf 静默写进参数.
+    """
+    for p in params:
+        g = p.grad
+        if g is None:
+            continue
+        if not isinstance(g, np.ndarray) or g.shape != p.data.shape \
+                or g.dtype.kind not in "fiu":
+            raise ValueError(
+                f"{owner} 梯度形状应为 {p.data.shape} 的数值数组, "
+                f"实际 {getattr(g, 'shape', type(g).__name__)}")
+        if not np.all(np.isfinite(g)):
+            raise ValueError(f"{owner} 梯度含 NaN/Inf, 拒绝更新参数")
+
+
 class Adam:
     def __init__(self, params, lr=0.02, b1=0.9, b2=0.999, eps=1e-8):
-        if not np.isfinite(lr) or lr < 0:
+        lr = _finite_scalar(lr, "lr")
+        b1 = _finite_scalar(b1, "b1")
+        b2 = _finite_scalar(b2, "b2")
+        eps = _finite_scalar(eps, "eps")
+        if lr < 0:
             raise ValueError(f"lr 必须是非负有限数, 实际 {lr!r}")
         if not (0 <= b1 < 1) or not (0 <= b2 < 1):
             raise ValueError(f"b1/b2 必须在 [0, 1) 内, 实际 b1={b1!r} b2={b2!r}")
-        if not np.isfinite(eps) or eps <= 0:
+        if eps <= 0:
             raise ValueError(f"eps 必须是正有限数, 实际 {eps!r}")
-        params = list(params)  # 生成器也要能用: 先物化, 否则 step 时已被消费完
+        params = _validate_params(params, "Adam")
         self.p, self.lr, self.b1, self.b2, self.eps, self.t = params, lr, b1, b2, eps, 0
         self.m = [np.zeros_like(p.data) for p in params]
         self.v = [np.zeros_like(p.data) for p in params]
 
     def step(self):
+        # 先校验全部梯度与 m/v 状态再动任何参数/t: 任一不合规
+        # 时整体保持原样, 不留半更新状态
+        _check_grads(self.p, "Adam")
+        if len(self.m) != len(self.p) or len(self.v) != len(self.p):
+            raise ValueError(
+                f"Adam m/v 长度应与参数数 {len(self.p)} 一致, 实际 "
+                f"{len(self.m)}/{len(self.v)}")
+        for p, m, v in zip(self.p, self.m, self.v):
+            for label, arr in (("m", m), ("v", v)):
+                if not isinstance(arr, np.ndarray) \
+                        or arr.shape != p.data.shape \
+                        or not np.all(np.isfinite(arr)):
+                    raise ValueError(
+                        f"Adam {label} 状态应为形状 {p.data.shape} 的"
+                        "有限数组, 状态已损坏")
         self.t += 1
         for i, p in enumerate(self.p):
             g = p.grad
@@ -46,9 +114,11 @@ class Adam:
 
 
 def clip_grad(params, max_norm):
-    if not np.isfinite(max_norm) or max_norm < 0:
+    max_norm = _finite_scalar(max_norm, "max_norm")
+    if max_norm < 0:
         raise ValueError(f"max_norm 必须是非负有限数, 实际 {max_norm!r}")
-    params = list(params)
+    params = _validate_params(params, "clip_grad")
+    _check_grads(params, "clip_grad")
     gs = [p.grad for p in params if p.grad is not None]
     norm = math.sqrt(sum(float((g * g).sum()) for g in gs))
     if norm > max_norm:

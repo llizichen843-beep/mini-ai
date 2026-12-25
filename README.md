@@ -295,7 +295,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 189 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 196 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 
