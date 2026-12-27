@@ -220,9 +220,24 @@ def cross_entropy(logits, y, weights=None):
     w = np.ones(n) if weights is None else np.asarray(weights, dtype=np.float64)
     if w.shape != (n,):
         raise ValueError(f"weights 形状必须是 ({n},), 实际 {w.shape}")
-    z = logits.data - logits.data.max(axis=1, keepdims=True)
-    logp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
-    loss = -(logp[np.arange(n), y] * w).mean()
+    # NaN/Inf 输入旧实现静默给 NaN loss 与 NaN 梯度, 会把参数污染
+    # 成 NaN 且无从定位; 与本仓其它入口一致, 在源头拒绝. 有限的
+    # 极端值不受影响 (减最大值后计算, 见下).
+    if not np.all(np.isfinite(logits.data)):
+        raise ValueError("logits 必须全部为有限数, 不能含 NaN/Inf")
+    if not np.all(np.isfinite(w)):
+        raise ValueError("weights 必须全部为有限数, 不能含 NaN/Inf")
+    with np.errstate(over="ignore"):
+        # 有限极端值相减可溢出为 -inf (如 1e308 与 -1e308), 那是
+        # logp 的正确饱和值, 不是错误, 不必刷 RuntimeWarning.
+        z = logits.data - logits.data.max(axis=1, keepdims=True)
+        logp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+    # 权重为 0 的样本不贡献 loss: 只算非零权重样本, 避免目标
+    # logp 饱和为 -inf 时 0 * -inf = NaN 把整个 loss 毒化.
+    contrib = np.zeros(n)
+    nz = w != 0
+    contrib[nz] = -logp[np.arange(n), y][nz] * w[nz]
+    loss = contrib.mean()
 
     def bw(g):
         p = np.exp(logp)
