@@ -155,6 +155,39 @@ class TestCrossEntropyValidation(unittest.TestCase):
         loss = cross_entropy(Tensor(np.zeros((2, 3))), [0, 2])
         self.assertAlmostEqual(float(loss.data), np.log(3))
 
+    def test_rejects_nonfinite_logits_and_weights(self):
+        # NaN/+Inf logits 旧实现静默给 NaN loss 与 NaN 梯度, 手写 SGD
+        # 会把参数污染成 NaN; 与本仓其它入口一致, 在源头明确报错.
+        # -Inf 也不例外: 全 -Inf 行同样是 NaN, 统一要求有限, 不留
+        # "某些位置能用"的隐含约定.
+        for bad in (np.nan, np.inf, -np.inf):
+            with self.assertRaises(ValueError):
+                cross_entropy(Tensor(np.array([[bad, 0.0]])), np.array([0]))
+            with self.assertRaises(ValueError):
+                cross_entropy(Tensor(np.zeros((1, 2))), np.array([0]),
+                              weights=np.array([bad]))
+
+    def test_extreme_finite_logits_and_zero_weight(self):
+        # 有限极端值仍须可用: 减最大值后不溢出
+        logits = param(np.array([[1000.0, -1000.0]]))
+        loss = cross_entropy(logits, np.array([1]))
+        self.assertAlmostEqual(float(loss.data), 2000.0)
+        loss.backward()
+        np.testing.assert_allclose(logits.grad, [[1.0, -1.0]])
+        logits = param(np.array([[1e308, 1e308]]))
+        loss = cross_entropy(logits, np.array([0]))
+        self.assertAlmostEqual(float(loss.data), np.log(2))
+        loss.backward()
+        np.testing.assert_allclose(logits.grad, [[-0.5, 0.5]])
+        # 权重为 0 的样本不贡献 loss: 即使目标 logp 因极端有限
+        # logits 溢出为 -inf, 也不能算出 0 * -inf = NaN
+        logits = param(np.array([[1e308, -1e308]]))
+        loss = cross_entropy(logits, np.array([1]),
+                             weights=np.array([0.0]))
+        self.assertEqual(float(loss.data), 0.0)
+        loss.backward()
+        np.testing.assert_allclose(logits.grad, [[0.0, 0.0]])
+
 
 class TestConvPool(unittest.TestCase):
     def test_rectangular_kernel(self):
