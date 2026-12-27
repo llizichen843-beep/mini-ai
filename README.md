@@ -119,7 +119,7 @@ step, stoi = info["step"], info["stoi"]       # 词表映射随文件回来
 python mini_ai.py gpt --text 我的文章.txt --prompt "你好"
 ```
 
-支持中英文 UTF-8 文本（至少 128 个字符）。内置语料只有约 2KB，模型会把原文基本背下来；文本越长，生成越像"创作"而不是"复读"。
+支持中英文 UTF-8 文本（至少 128 个字符）。内置语料只有约 2KB，模型会把原文基本背下来；文本越长，生成越像"创作"而不是"复读"。`--prompt` 的每个字符都须在语料词表内，含词表外字符会在训练开始前明确报错、不静默删字（与仅生成模式一致）。
 
 大语料加 `--stream` 流式分块读取，全文不进内存：
 
@@ -295,7 +295,7 @@ ci/                 GitHub Actions 工作流（待启用，见 ci/README.md）
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 196 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
+python -m unittest discover -s tests -v   # 199 个测试：逐模块（autograd/nn/tools/cnn/gpt/rl/demos/viz/checkpoint/CLI）+ 兼容性
 python mini_ai.py selftest                # 11 项梯度检验（失败时退出码非零）
 ```
 
