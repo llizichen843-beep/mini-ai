@@ -120,11 +120,20 @@ def clip_grad(params, max_norm):
     params = _validate_params(params, "clip_grad")
     _check_grads(params, "clip_grad")
     gs = [p.grad for p in params if p.grad is not None]
-    norm = math.sqrt(sum(float((g * g).sum()) for g in gs))
+    # 先按最大绝对值缩放再算范数: 直接平方时有限的大梯度
+    # (如 3e307) 会溢出成 inf, 误判超限并把梯度整体清零;
+    # 极小梯度 (如 1e-320) 平方则下溢为 0, 该裁时不裁.
+    scale = max((float(np.abs(g).max()) for g in gs if g.size), default=0.0)
+    if scale == 0.0:
+        return 0.0
+    unit = math.sqrt(sum(float(((g / scale) ** 2).sum()) for g in gs))
+    norm = scale * unit  # 真范数超过 float 上限时为 inf, 属实
     if norm > max_norm:
         for p in params:
             if p.grad is not None:
-                p.grad = p.grad * (max_norm / norm)
+                # 在缩放空间里乘 max_norm/unit, norm 为 inf 时
+                # 也不会出现 max_norm/inf=0 把梯度清零
+                p.grad = (p.grad / scale) * (max_norm / unit)
     return norm
 
 

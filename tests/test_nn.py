@@ -1,5 +1,6 @@
 """miniai.nn 逐模块测试：Adam、clip_grad、MLP、Dense、LayerNorm。"""
 import unittest
+import warnings
 
 import numpy as np
 
@@ -120,6 +121,42 @@ class TestClipGrad(unittest.TestCase):
         for bad_norm in (True, np.array([1.0]), "1.0"):
             with self.assertRaises(ValueError, msg=repr(bad_norm)):
                 clip_grad([p], bad_norm)
+
+    def test_huge_finite_grads_do_not_overflow_to_zero(self):
+        # 旧实现直接平方: 3e307 的平方溢出为 inf, 范数误报 inf,
+        # 明明未超 max_norm=1e308 却把梯度整体清零
+        p = param(np.zeros(1))
+        p.grad = np.array([3e307])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            norm = clip_grad([p], 1e308)
+        self.assertEqual(norm, 3e307)
+        np.testing.assert_allclose(p.grad, [3e307])
+        # 真超限时应裁到 max_norm, 而不是清零
+        p = param(np.zeros(2))
+        p.grad = np.array([1e308, 1e308])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            norm = clip_grad([p], 1.0)
+        self.assertAlmostEqual(norm / 1e308, np.sqrt(2.0))
+        np.testing.assert_allclose(
+            p.grad, [np.sqrt(0.5), np.sqrt(0.5)], rtol=1e-12)
+        # 真范数超过 float 上限时 norm 为 inf 属实, 但裁剪仍须生效
+        p = param(np.zeros(2))
+        p.grad = np.array([1.7e308, 1.7e308])
+        norm = clip_grad([p], 1.7e308)
+        self.assertTrue(np.isinf(norm))
+        np.testing.assert_allclose(
+            p.grad, [1.7e308 / np.sqrt(2.0)] * 2, rtol=1e-12)
+
+    def test_tiny_grads_do_not_underflow_past_clipping(self):
+        # 旧实现平方下溢: 1e-320 的平方为 0, 范数误报 0,
+        # max_norm=0 时梯度没被清零
+        p = param(np.zeros(1))
+        p.grad = np.array([1e-320])
+        norm = clip_grad([p], 0.0)
+        self.assertEqual(norm, 1e-320)
+        np.testing.assert_allclose(p.grad, [0.0])
 
     def test_zero_max_norm_zeroes_grads_and_empty_ok(self):
         p = param(np.zeros(2))
