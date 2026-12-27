@@ -214,13 +214,36 @@ class GPT:
         return self.lnf(x) @ self.wte.transpose()             # (B,T,V)
 
     def generate(self, ids, n, temperature=0.7, seed=0):
-        ids = [int(i) for i in ids]
+        # 起始 token 须为整数 id 序列: float 会被 int() 静默截断
+        # (1.9 -> 1)、字符串 "12" 会被逐字当成 [1, 2]、bool 会
+        # 当成 0/1, 都是静默生成错的开头, 直接拒绝
+        if isinstance(ids, (str, bytes)):
+            raise ValueError(
+                f"generate 起始 token 必须是整数 id 序列, 实际 {ids!r}")
+        try:
+            raw_ids = list(ids)
+        except TypeError:
+            raise ValueError(
+                f"generate 起始 token 必须是整数 id 序列, 实际 {ids!r}"
+            ) from None
+        if any(isinstance(i, bool)
+               or not isinstance(i, (int, np.integer)) for i in raw_ids):
+            raise ValueError(
+                f"generate 起始 token 必须是整数 id, 实际 {raw_ids!r}")
+        ids = [int(i) for i in raw_ids]
         if not ids:
             raise ValueError("generate 需要至少一个起始 token")
-        if n < 0:
-            raise ValueError(f"生成长度 n 不能为负, 实际 {n!r}")
-        if not np.isfinite(temperature) or temperature <= 0:
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+                or n < 0:
+            raise ValueError(f"生成长度 n 必须是非负整数, 实际 {n!r}")
+        n = int(n)
+        if isinstance(temperature, bool) \
+                or not isinstance(temperature,
+                                  (int, float, np.integer, np.floating)) \
+                or not np.isfinite(temperature) or temperature <= 0:
             raise ValueError(f"temperature 必须是正有限数, 实际 {temperature!r}")
+        if isinstance(seed, bool):
+            raise ValueError(f"seed 不能是 bool, 实际 {seed!r}")
         if min(ids) < 0 or max(ids) >= self.vocab:
             raise ValueError(f"起始 token 必须在 [0, {self.vocab}) 内, 实际 {ids}")
         # seed 可为整数（新建 Generator）或现成的 Generator（直接
@@ -478,6 +501,8 @@ def _demo_gpt_impl(stack, fast=False, text=None, prompt=None, steps=None,
         raise ValueError(f"steps 必须是正整数，实际 {steps!r}")
     _validate_generation_params(seed, gen_tokens, temperature)
     chunk_chars = _validate_stream_params(stream, text, chunk_chars)
+    if prompt is not None and (not isinstance(prompt, str) or not prompt):
+        raise ValueError(f"prompt 必须是非空字符串，实际 {prompt!r}")
     if generate_only:
         conflicts = [name for name, given in
                      (("steps", steps is not None),
@@ -563,6 +588,18 @@ def _demo_gpt_impl(stack, fast=False, text=None, prompt=None, steps=None,
         data = np.array([stoi[c] for c in corpus])
     V, B = len(chars), 16
     steps = steps if steps is not None else (500 if fast else 1000)
+    # prompt 在训练开始前定版并校验: 含词表外字符明确报错,
+    # 与仅生成模式一致, 不静默删字 (旧行为训练完才把 prompt
+    # 删改成另一个开头, 全词表外时甚至悄悄换成语料开头)
+    if prompt is None:
+        prompt = corpus_head if text else "A neural network "
+        if not set(prompt) <= set(stoi):
+            prompt = corpus_head
+    unknown = sorted(set(prompt) - set(stoi))
+    if unknown:
+        raise ValueError(
+            f"prompt 含词表外字符 {unknown}，拒绝静默删字后生成；"
+            "请换用语料词表内的字符（或先把这些字符加入语料）")
 
     start_step = 0
     if resume:
@@ -677,8 +714,6 @@ def _demo_gpt_impl(stack, fast=False, text=None, prompt=None, steps=None,
         # 结束清理：覆盖不带 checkpoint_every、或本次未触发周期
         # 存档时既有档案超额的情况（带周期存档时此处通常无事可删）
         _prune_periodic()
-    prompt = prompt or ("A neural network " if not text else corpus_head)
-    prompt = "".join(c for c in prompt if c in stoi) or corpus_head
     out = model.generate([stoi[c] for c in prompt], gen_tokens,
                          temperature=temperature, seed=rng)
     generated = "".join(chars[i] for i in out)
