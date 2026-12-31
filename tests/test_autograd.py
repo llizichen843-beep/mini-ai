@@ -196,6 +196,28 @@ class TestTensorOps(unittest.TestCase):
     def test_gelu_at_zero(self):
         self.assertAlmostEqual(float(gelu(Tensor(np.array([0.0]))).data[0]), 0.0)
 
+    def test_gelu_finite_extremes_no_nan_gradient(self):
+        # 有限大输入旧实现 x**3 溢出 inf: 前向饱和正确, 反向
+        # inf * 0 却给 NaN 梯度并刷 RuntimeWarning. |x| >= 10
+        # 时 tanh 近似已精确饱和, 裁剪三次项自变量不改变
+        # 任何前向/梯度值, 极端处梯度应恰为 1 / 0.
+        import warnings
+        vals = np.array([1e200, -1e200, 1e308, -1e308, 10.0, -10.0, 1.0, -1.0])
+        x = param(vals.copy())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            y = gelu(x)
+            y.sum().backward()
+        np.testing.assert_array_equal(
+            y.data, [1e200, -0.0, 1e308, -0.0, 10.0, -0.0,
+                     y.data[6], y.data[7]])
+        # 常规区与未裁剪公式逐位一致
+        ref = vals[6:] * 0.5 * (np.tanh(
+            (vals[6:] + vals[6:] ** 3 * 0.044715) * 0.7978845608028654) + 1.0)
+        np.testing.assert_array_equal(y.data[6:], ref)
+        np.testing.assert_array_equal(x.grad[:6], [1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+        self.assertTrue(np.all(np.isfinite(x.grad)))
+
 
 class TestCrossEntropyValidation(unittest.TestCase):
     def test_rejects_negative_and_oob_labels(self):
