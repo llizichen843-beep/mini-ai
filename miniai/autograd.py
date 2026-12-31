@@ -76,11 +76,26 @@ class Tensor:
 
     def __matmul__(self, o):  # 支持 (B,T,C) @ (C,O) 这类批量形状
         o = o if isinstance(o, Tensor) else Tensor(o)
+        out = self.data @ o.data  # 形状不合规在此按 NumPy 报错
+        # NumPy 对一维操作数做提升: 左边补成 (1,K)、右边补成
+        # (K,1), 结果再挤掉补的轴. 反向必须做同样的提升, 否则
+        # swapaxes(..., -1, -2) 对一维数组直接抛 AxisError,
+        # 向量 @ 权重矩阵这类前向正常写法反向全崩.
+        a = self.data[None, :] if self.data.ndim == 1 else self.data
+        b = o.data[:, None] if o.data.ndim == 1 else o.data
 
         def bw(g):
-            self._acc(_unbroadcast(g @ np.swapaxes(o.data, -1, -2), self.data.shape))
-            o._acc(_unbroadcast(np.swapaxes(self.data, -1, -2) @ g, o.data.shape))
-        return Tensor(self.data @ o.data, (self, o), bw)
+            if self.data.ndim == 1 and o.data.ndim == 1:
+                g = g.reshape(1, 1)
+            elif self.data.ndim == 1:
+                g = g[..., None, :]
+            elif o.data.ndim == 1:
+                g = g[..., :, None]
+            ga = _unbroadcast(g @ np.swapaxes(b, -1, -2), a.shape)
+            gb = _unbroadcast(np.swapaxes(a, -1, -2) @ g, b.shape)
+            self._acc(ga.reshape(self.data.shape))
+            o._acc(gb.reshape(o.data.shape))
+        return Tensor(out, (self, o), bw)
 
     def __rmatmul__(self, o):
         return Tensor(o) @ self
