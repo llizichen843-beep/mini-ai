@@ -26,6 +26,42 @@ class TestTensorOps(unittest.TestCase):
         ((np.ones((3, 2)) @ y).sum()).backward()
         np.testing.assert_allclose(y.grad, np.full((2, 2), 3.0))
 
+    def test_matmul_1d_operands_backward(self):
+        # NumPy 把一维操作数提升为行/列向量再挤掉补的轴; 旧实现
+        # 反向对一维数组 swapaxes(-1, -2) 直接抛 AxisError, 即
+        # 向量 @ 权重矩阵前向正常、backward 全崩
+        x = param(np.array([1.0, 2.0, 3.0]))
+        w = param(np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]))
+        ((x @ w) * np.array([2.0, -1.0])).sum().backward()
+        np.testing.assert_allclose(x.grad, [2.0, -1.0, 1.0])
+        np.testing.assert_allclose(w.grad, [[2.0, -1.0], [4.0, -2.0], [6.0, -3.0]])
+
+        a = param(np.array([[1.0, 2.0], [3.0, 4.0]]))
+        v = param(np.array([1.0, -1.0]))
+        ((a @ v) * np.array([2.0, 3.0])).sum().backward()
+        np.testing.assert_allclose(a.grad, [[2.0, -2.0], [3.0, -3.0]])
+        np.testing.assert_allclose(v.grad, [11.0, 16.0])
+
+        x = param(np.array([1.0, 2.0]))
+        v = param(np.array([3.0, 4.0]))
+        (x @ v).backward()  # 一维 @ 一维得标量
+        np.testing.assert_allclose(x.grad, [3.0, 4.0])
+        np.testing.assert_allclose(v.grad, [1.0, 2.0])
+
+        # 一维与批量矩阵相乘: 向量梯度须跨批量轴累加
+        x = param(np.array([1.0, 2.0]))
+        b = param(np.arange(12.0).reshape(2, 2, 3))
+        (x @ b).sum().backward()
+        np.testing.assert_allclose(x.grad, [24.0, 42.0])
+        np.testing.assert_allclose(
+            b.grad, [[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]] * 2)
+
+        a = param(np.arange(12.0).reshape(2, 3, 2))
+        v = param(np.array([1.0, -1.0]))
+        (a @ v).sum().backward()
+        np.testing.assert_allclose(v.grad, [30.0, 36.0])
+        np.testing.assert_allclose(a.grad, np.broadcast_to([1.0, -1.0], (2, 3, 2)))
+
     def test_mean_tuple_and_negative_axis(self):
         x = param(np.arange(6.0).reshape(2, 3))
         self.assertAlmostEqual(float(x.mean(axis=(0, 1)).data), 2.5)
