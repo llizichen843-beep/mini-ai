@@ -226,7 +226,25 @@ def param(x):
 
 
 def gelu(x):
-    return x * 0.5 * (((x + (x ** 3) * 0.044715) * 0.7978845608028654).tanh() + 1.0)
+    # tanh 近似在 |x| >= 10 时已在 float64 下精确饱和 (内层
+    # 约 +-43.7, tanh 恰为 +-1), 把三次项的自变量裁到
+    # [-10, 10] 前向不变、饱和区梯度恰为 1/0; 不裁时有限
+    # 大输入 (如 1e200) 的 x**3 溢出为 inf, 前向虽饱和
+    # 正确, 反向却 inf * 0 给出 NaN 梯度. 写成融合算子
+    # 而非组合四则运算, 也避免标量 0.5 的无用梯度在
+    # |x| 接近 float 上限时溢出刷 RuntimeWarning.
+    xc = np.clip(x.data, -10.0, 10.0)
+    t = np.tanh((xc + xc ** 3 * 0.044715) * 0.7978845608028654)
+    out = (x.data * 0.5) * (t + 1.0)
+
+    def bw(g):
+        # 饱和区 (|x| > 10) 内层对 x 的导数为 0, 先置零
+        # 再乘 x, 有限大输入下不会出现 inf * 0.
+        d_inner = 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * xc * xc)
+        coeff = np.where(np.abs(x.data) > 10.0, 0.0,
+                         0.5 * (1.0 - t * t) * d_inner)
+        x._acc(g * (0.5 * (t + 1.0) + x.data * coeff))
+    return Tensor(out, (x,), bw)
 
 
 def cross_entropy(logits, y, weights=None):
