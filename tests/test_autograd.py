@@ -1,5 +1,6 @@
 """miniai.autograd 逐模块测试：运算、广播、边界与输入校验。"""
 import unittest
+import warnings
 
 import numpy as np
 
@@ -106,6 +107,32 @@ class TestTensorOps(unittest.TestCase):
         s = Tensor(np.array([[1000.0, 1000.0]])).softmax(-1)
         np.testing.assert_allclose(s.data, [[0.5, 0.5]])
         self.assertTrue(np.all(np.isfinite(Tensor(np.array([500.0])).tanh().data)))
+
+    def test_softmax_rejects_nonfinite_slice_max(self):
+        # 旧实现对 NaN/+Inf/全 -Inf 切片静默给出整行 NaN 与 NaN 梯度
+        for bad in (np.nan, np.inf):
+            with self.assertRaises(ValueError):
+                Tensor(np.array([[bad, 0.0]])).softmax(-1)
+        with self.assertRaises(ValueError):
+            Tensor(np.array([[-np.inf, -np.inf]])).softmax(-1)
+        # 只有一行坏也要拒绝, 不能让好行掩盖坏行; axis=0 同理
+        with self.assertRaises(ValueError):
+            Tensor(np.array([[0.0, 1.0], [np.nan, 0.0]])).softmax(-1)
+        with self.assertRaises(ValueError):
+            Tensor(np.array([[0.0, -np.inf], [1.0, -np.inf]])).softmax(axis=0)
+
+    def test_softmax_neg_inf_mask_and_extreme_finite(self):
+        # -Inf 掩码位仍可用: 概率恰为 0, 梯度也恰为 0
+        x = param(np.array([[0.0, -np.inf, 0.0]]))
+        s = x.softmax(-1)
+        np.testing.assert_allclose(s.data, [[0.5, 0.0, 0.5]])
+        (s * np.array([[1.0, 5.0, -1.0]])).sum().backward()
+        np.testing.assert_allclose(x.grad, [[0.5, 0.0, -0.5]])
+        # 有限极端值相减溢出为 -inf 是正确饱和, 不应刷 RuntimeWarning
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            s = Tensor(np.array([[1e308, -1e308]])).softmax(-1)
+        np.testing.assert_allclose(s.data, [[1.0, 0.0]])
 
     def test_transpose_negative_axes_gradient(self):
         # 负轴与正轴是同一置换, 梯度必须一致 (旧实现 argsort 未归一化,

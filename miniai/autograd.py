@@ -110,7 +110,17 @@ class Tensor:
         return Tensor(t, (self,), lambda g: self._acc(g * (1 - t * t)))
 
     def softmax(self, axis=-1):
-        e = np.exp(self.data - self.data.max(axis=axis, keepdims=True))
+        m = self.data.max(axis=axis, keepdims=True)
+        # 切片最大值非有限意味着该切片含 NaN、含 +Inf 或全为 -Inf:
+        # 旧实现 exp(x - m) 静默给出整行 NaN 及 NaN 梯度, 无从定位
+        # (与 cross_entropy 的有限输入契约一致). 单个 -Inf 掩码位
+        # 不受影响: 只要切片里还有有限最大值, 它 exp 后恰为 0.
+        if not np.all(np.isfinite(m)):
+            raise ValueError("softmax 每个切片须含有限最大值, 不能含 NaN/+Inf 或全为 -Inf")
+        with np.errstate(over="ignore", invalid="ignore"):
+            # 有限极端值相减可溢出为 -inf (如 -1e308 - 1e308), 那是
+            # exp 的正确饱和输入, 不是错误, 不必刷 RuntimeWarning.
+            e = np.exp(self.data - m)
         s = e / e.sum(axis=axis, keepdims=True)
 
         def bw(g):
