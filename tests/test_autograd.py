@@ -203,6 +203,8 @@ class TestConvPool(unittest.TestCase):
         x, w, b = Tensor(np.zeros((1, 1, 4, 4))), param(np.zeros((2, 1, 3, 3))), param(np.zeros(2))
         with self.assertRaises(ValueError):
             conv2d(x, w, b, pad=-1)
+        with self.assertRaises(ValueError):  # bool 不是 pad=1 的合法写法
+            conv2d(x, w, b, pad=True)
         with self.assertRaises(ValueError):  # 通道不匹配
             conv2d(x, param(np.zeros((2, 3, 3, 3))), b)
         with self.assertRaises(ValueError):  # 核比填充后输入还大

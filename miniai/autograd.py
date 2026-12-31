@@ -253,7 +253,7 @@ def conv2d(x, w, b, pad=1):
     b = b if isinstance(b, Tensor) else Tensor(b)
     if x.data.ndim != 4 or w.data.ndim != 4:
         raise ValueError(f"x 与 w 必须是四维, 实际 {x.data.shape} 与 {w.data.shape}")
-    if not isinstance(pad, (int, np.integer)) or pad < 0:
+    if isinstance(pad, bool) or not isinstance(pad, (int, np.integer)) or pad < 0:
         raise ValueError(f"pad 必须是非负整数, 实际 {pad!r}")
     N, C, H, W = x.data.shape
     F, WC, KH, KW = w.data.shape
