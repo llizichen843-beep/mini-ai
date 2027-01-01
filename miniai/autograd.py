@@ -239,7 +239,12 @@ def gelu(x):
     # |x| 接近 float 上限时溢出刷 RuntimeWarning.
     xc = np.clip(x.data, -10.0, 10.0)
     t = np.tanh((xc + xc ** 3 * 0.044715) * 0.7978845608028654)
-    out = (x.data * 0.5) * (t + 1.0)
+    with np.errstate(invalid="ignore"):
+        # x = -Inf 时 (t + 1) 恰为 0, -Inf * 0 给 NaN, 但
+        # gelu 的极限是 -0 (与有限大负输入一致, 如 relu
+        # 对 -Inf 钳到 0); 先算再用 where 选回极限值,
+        # NaN 输入仍透传 NaN, 有限值逐位不变.
+        out = np.where(x.data == -np.inf, -0.0, (x.data * 0.5) * (t + 1.0))
 
     def bw(g):
         # 饱和区 (|x| > 10) 内层对 x 的导数为 0, 先置零
@@ -247,7 +252,14 @@ def gelu(x):
         d_inner = 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * xc * xc)
         coeff = np.where(np.abs(x.data) > 10.0, 0.0,
                          0.5 * (1.0 - t * t) * d_inner)
-        x._acc(g * (0.5 * (t + 1.0) + x.data * coeff))
+        with np.errstate(invalid="ignore"):
+            # x = +-Inf 时 coeff 为 0, x * coeff 是 inf * 0
+            # 给 NaN 梯度; 极限梯度应恰为 1 / 0, 即只剩
+            # 0.5 * (t + 1) 一项. coeff 为 0 时该项恒为
+            # 0 (有限饱和区 x * 0 本就是 0), where 选回不
+            # 改变有限值; NaN 输入 coeff 为 NaN 不走此支.
+            x_term = np.where(coeff == 0.0, 0.0, x.data * coeff)
+        x._acc(g * (0.5 * (t + 1.0) + x_term))
     return Tensor(out, (x,), bw)
 
 
