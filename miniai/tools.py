@@ -49,13 +49,23 @@ def kmeans(X, k, n_init=10, iters=50, seed=0):
         raise ValueError(f"k 必须在 [1, {len(X)}] 内, 实际 {k!r}")
     if n_init < 1 or iters < 1:
         raise ValueError(f"n_init 与 iters 必须是正整数, 实际 {n_init!r}/{iters!r}")
+    # 有限极端值直接平方会溢出 (如 1e200 的平方为 inf, k-means++
+    # 的概率随之变 NaN 报错) 或下溢为 0 (如 1e-200, 距离全为 0
+    # 标签全挤到一类). 聚类结果对整体缩放不变, 先按最大绝对值
+    # 缩放到单位量级再算距离/inertia, 中心最后乘回; 常规量级
+    # 不缩放, 结果逐位不变.
+    scale = float(np.abs(X).max()) if X.size else 0.0
+    if scale > 1e140 or 0.0 < scale < 1e-140:
+        Xs = X / scale
+    else:
+        scale, Xs = 1.0, X
     best = None
     for s in range(n_init):
-        lab, C = _kmeans_once(X, k, iters, seed + s)
-        inertia = ((X - C[lab]) ** 2).sum()
+        lab, C = _kmeans_once(Xs, k, iters, seed + s)
+        inertia = ((Xs - C[lab]) ** 2).sum()
         if best is None or inertia < best[0]:
             best = (inertia, lab, C)
-    return best[1], best[2]
+    return best[1], best[2] * scale
 
 
 def ascii_map(predict, X, y, w=60, h=24):

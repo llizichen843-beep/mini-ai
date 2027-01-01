@@ -1,5 +1,6 @@
 """miniai.tools 逐模块测试：螺旋数据、K-Means、终端可视化。"""
 import unittest
+import warnings
 
 import numpy as np
 
@@ -41,6 +42,25 @@ class TestKMeans(unittest.TestCase):
             kmeans(np.ones(5), 2)          # 不是二维
         with self.assertRaises(ValueError):
             kmeans(np.array([[np.nan, 0.0], [1.0, 1.0]]), 2)
+
+    def test_extreme_finite_scales_do_not_overflow_or_underflow(self):
+        # 1e200 直接平方溢出为 inf (概率变 NaN 报错), 1e-200
+        # 平方下溢为 0 (距离全为 0, 标签全挤到一类); 缩放后
+        # 应与单位量级得到同样的左右两簇, 且无 RuntimeWarning.
+        base = np.array([[1.0, 0.0], [-1.0, 0.0],
+                         [1.0, 1.0], [-1.0, 1.0]])
+        for factor in (1e200, 1e-200):
+            with self.subTest(factor=factor):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    labels, centers = kmeans(base * factor, 2, seed=0)
+                self.assertEqual(labels[0], labels[2])
+                self.assertEqual(labels[1], labels[3])
+                self.assertNotEqual(labels[0], labels[1])
+                order = np.argsort(centers[:, 0])
+                np.testing.assert_allclose(
+                    centers[order] / factor,
+                    [[-1.0, 0.5], [1.0, 0.5]], rtol=1e-12)
 
     def test_deterministic_with_seed(self):
         X = np.random.default_rng(0).normal(size=(30, 2))
