@@ -80,15 +80,25 @@ class Adam:
         self.p, self.lr, self.b1, self.b2, self.eps, self.t = params, lr, b1, b2, eps, 0
         self.m = [np.zeros_like(p.data) for p in params]
         self.v = [np.zeros_like(p.data) for p in params]
+        # 逐参数的梯度单位缩放: 存下的 m 是真 m / scale、v 是
+        # 真 v / scale**2 (见 step). 常规量级恒为 1, 行为逐位不变.
+        self.scale = [1.0] * len(params)
 
     def step(self):
         # 先校验全部梯度与 m/v 状态再动任何参数/t: 任一不合规
         # 时整体保持原样, 不留半更新状态
         _check_grads(self.p, "Adam")
-        if len(self.m) != len(self.p) or len(self.v) != len(self.p):
+        if len(self.m) != len(self.p) or len(self.v) != len(self.p) \
+                or len(self.scale) != len(self.p):
             raise ValueError(
-                f"Adam m/v 长度应与参数数 {len(self.p)} 一致, 实际 "
-                f"{len(self.m)}/{len(self.v)}")
+                f"Adam m/v/scale 长度应与参数数 {len(self.p)} 一致, 实际 "
+                f"{len(self.m)}/{len(self.v)}/{len(self.scale)}")
+        for s in self.scale:
+            if isinstance(s, bool) \
+                    or not isinstance(s, (int, float, np.integer, np.floating)) \
+                    or not math.isfinite(float(s)) or s < 1:
+                raise ValueError(
+                    f"Adam scale 应为 >= 1 的有限数, 状态已损坏: {s!r}")
         for p, m, v in zip(self.p, self.m, self.v):
             for label, arr in (("m", m), ("v", v)):
                 if not isinstance(arr, np.ndarray) \
@@ -102,11 +112,27 @@ class Adam:
             g = p.grad
             if g is None:
                 continue
-            self.m[i] = self.b1 * self.m[i] + (1 - self.b1) * g
-            self.v[i] = self.b2 * self.v[i] + (1 - self.b2) * g * g
+            # 有限大梯度直接平方会溢出: g=1e200 时 v 变 inf,
+            # 更新静默变 0, 且 inf 状态让之后每一步都报损坏.
+            # Adam 更新对梯度整体缩放不变 (eps 随之除以 scale),
+            # 故把该参数的梯度单位放大到存下的梯度不超过
+            # 1e140 (平方 1e280, 离上限还有余量), 已存的 m/v
+            # 同步换算到新单位; scale 只增不减, 后续常规梯度
+            # 在同一单位下继续累积, 结果与未缩放时一致.
+            scale = float(self.scale[i])
+            gmax = float(np.abs(g).max()) if g.size else 0.0
+            if gmax > 1e140 * scale:
+                new_scale = gmax / 1e140
+                ratio = scale / new_scale
+                self.m[i] = self.m[i] * ratio
+                self.v[i] = self.v[i] * (ratio * ratio)
+                scale = self.scale[i] = new_scale
+            gs = g if scale == 1.0 else g / scale
+            self.m[i] = self.b1 * self.m[i] + (1 - self.b1) * gs
+            self.v[i] = self.b2 * self.v[i] + (1 - self.b2) * gs * gs
             mh = self.m[i] / (1 - self.b1 ** self.t)
             vh = self.v[i] / (1 - self.b2 ** self.t)
-            p.data -= self.lr * mh / (np.sqrt(vh) + self.eps)
+            p.data -= self.lr * mh / (np.sqrt(vh) + self.eps / scale)
 
     def zero_grad(self):
         for p in self.p:
