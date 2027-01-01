@@ -230,6 +230,23 @@ class TestTensorOps(unittest.TestCase):
         np.testing.assert_array_equal(x.grad[:6], [1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
         self.assertTrue(np.all(np.isfinite(x.grad)))
 
+    def test_gelu_infinite_inputs_limit_values(self):
+        # 旧实现 gelu(-Inf) = -Inf * 0 = NaN (极限应为 -0,
+        # 与有限大负输入及 relu 对 -Inf 的钳制一致),
+        # gelu(+Inf) 前向虽为 Inf, 反向 inf * 0 却给 NaN
+        # 梯度 (极限应为 1), 两者都刷 RuntimeWarning.
+        x = param(np.array([-np.inf, np.inf, np.nan, -1.0, 1.0]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            y = gelu(x)
+            y.sum().backward()
+        np.testing.assert_array_equal(y.data[:2], [-0.0, np.inf])
+        self.assertTrue(np.signbit(y.data[0]))
+        self.assertTrue(np.isnan(y.data[2]))  # NaN 仍透传
+        np.testing.assert_array_equal(x.grad[:2], [0.0, 1.0])
+        self.assertTrue(np.isnan(x.grad[2]))
+        self.assertTrue(np.all(np.isfinite(x.grad[3:])))
+
 
 class TestCrossEntropyValidation(unittest.TestCase):
     def test_rejects_negative_and_oob_labels(self):
