@@ -27,12 +27,54 @@ def _fmt(v):
     return f"{v:.4g}"
 
 
+_FMAX = float(np.finfo(np.float64).max)
+
+
 def _axis_range(lo, hi, pad_frac=0.05):
+    lo, hi = float(lo), float(hi)
     if lo == hi:  # 常量序列：人为撑开区间，否则除零/贴边
         pad = abs(lo) * 0.1 or 1.0
-        return lo - pad, hi + pad
-    pad = (hi - lo) * pad_frac
-    return lo - pad, hi + pad
+    else:
+        span = hi - lo
+        # 有限极端值作差会溢出 (如 1e308-(-1e308)=inf): 分开乘再减,
+        # pad 本身仍有限; 常规量级走原式, 结果逐位不变
+        pad = span * pad_frac if np.isfinite(span) else hi * pad_frac - lo * pad_frac
+    # 端点加 pad 也可能越过 float 上限 (如常量 1.7e308): 钳到上限,
+    # 常量时另一端镜像收回, 让该值仍居中而不是贴边/变 inf
+    a = lo - pad if pad <= lo + _FMAX else -_FMAX
+    b = hi + pad if pad <= _FMAX - hi else _FMAX
+    if lo == hi and b == _FMAX and hi + pad > _FMAX:
+        a = lo - (_FMAX - lo)
+    elif lo == hi and a == -_FMAX and lo - pad < -_FMAX:
+        b = lo + (lo + _FMAX)
+    return a, b
+
+
+def _frac(v, rng):
+    """v 在区间 rng 中的相对位置; 区间宽溢出为 inf 时先缩放再算。"""
+    lo, hi = rng
+    span = hi - lo
+    if np.isfinite(span):
+        return (v - lo) / span
+    s = max(abs(lo), abs(hi))
+    return (v / s - lo / s) / (hi / s - lo / s)
+
+
+def _at(rng, f):
+    """区间 rng 中相对位置 f 处的刻度值; 宽溢出时用凸组合避免 inf。"""
+    lo, hi = rng
+    span = hi - lo
+    return lo + f * span if np.isfinite(span) else lo * (1 - f) + hi * f
+
+
+def _linspace(rng, n):
+    """np.linspace(rng[0], rng[1], n); 宽溢出时缩放生成再乘回,
+    否则步长为 inf、网格全是 NaN/inf 喂给 predict。"""
+    lo, hi = rng
+    if np.isfinite(hi - lo):
+        return np.linspace(lo, hi, n)
+    s = max(abs(lo), abs(hi))
+    return np.linspace(lo / s, hi / s, n) * s
 
 
 def _frame(width, height, title, xlabel, ylabel):
@@ -67,9 +109,9 @@ def _ticks(parts, box, xr, yr, n=5):
         parts.append(f'<line x1="{x0}" y1="{_fmt(py)}" x2="{x1}" y2="{_fmt(py)}" '
                      f'stroke="#e5e5e5"/>')
         parts.append(f'<text x="{_fmt(px)}" y="{y1 + 16}" text-anchor="middle">'
-                     f'{_fmt(xr[0] + fx * (xr[1] - xr[0]))}</text>')
+                     f'{_fmt(_at(xr, fx))}</text>')
         parts.append(f'<text x="{x0 - 6}" y="{_fmt(py + 4)}" text-anchor="end">'
-                     f'{_fmt(yr[0] + fy * (yr[1] - yr[0]))}</text>')
+                     f'{_fmt(_at(yr, fy))}</text>')
     parts.append(f'<rect x="{x0}" y="{y0}" width="{x1 - x0}" height="{y1 - y0}" '
                  f'fill="none" stroke="#999"/>')
 
@@ -106,7 +148,7 @@ def line_chart_svg(series, title="", xlabel="", ylabel="", width=640, height=400
         return x0 + (i - xr[0]) / (xr[1] - xr[0]) * (x1 - x0)
 
     def py(v):
-        return y1 - (v - yr[0]) / (yr[1] - yr[0]) * (y1 - y0)
+        return y1 - _frac(v, yr) * (y1 - y0)
 
     for k, (name, arr) in enumerate(data.items()):
         color = PALETTE[k % len(PALETTE)]
@@ -148,8 +190,8 @@ def decision_boundary_svg(predict, X, y, title="", resolution=60,
     lo, hi = X.min(0), X.max(0)
     xr = _axis_range(lo[0], hi[0], 0.08)
     yr = _axis_range(lo[1], hi[1], 0.08)
-    gx = np.linspace(xr[0], xr[1], resolution)
-    gy = np.linspace(yr[1], yr[0], resolution)  # 第一行是 y 最大处
+    gx = _linspace(xr, resolution)
+    gy = _linspace((yr[1], yr[0]), resolution)  # 第一行是 y 最大处
     grid = np.c_[np.tile(gx, resolution), np.repeat(gy, resolution)]
     pred = np.asarray(predict(grid)).ravel()
     if len(pred) != len(grid):
@@ -175,8 +217,8 @@ def decision_boundary_svg(predict, X, y, title="", resolution=60,
             c = c2 + 1
     _ticks(parts, box, xr, yr)
     for (px_, py_), c in zip(X, y):
-        cx = x0 + (px_ - xr[0]) / (xr[1] - xr[0]) * (x1 - x0)
-        cy = y1 - (py_ - yr[0]) / (yr[1] - yr[0]) * (y1 - y0)
+        cx = x0 + _frac(px_, xr) * (x1 - x0)
+        cy = y1 - _frac(py_, yr) * (y1 - y0)
         parts.append(f'<circle cx="{_fmt(cx)}" cy="{_fmt(cy)}" r="3" '
                      f'fill="{color_of[c]}" stroke="white" stroke-width="0.8">'
                      f'<title>class {html.escape(str(c))}</title></circle>')
