@@ -181,6 +181,50 @@ class LayerNorm:
     def __call__(self, x):
         if x.data.shape[-1:] != (self.d,):
             raise ValueError(f"LayerNorm 期望最后一维为 {self.d}, 实际形状 {x.data.shape}")
+        # 有限极端值直接算 mean/var 会溢出: 如 [1e200, -1e200, 0]
+        # 的 var 为 inf, 归一化结果静默变 0; 常量行 [1.7e308]*3
+        # 的 mean 先溢出为 inf, 结果与梯度全变 NaN. LayerNorm
+        # 对逐行正缩放不变 (eps 随之按 1/s^2 缩放), 故极端行
+        # 先除以行内最大绝对值再算; 非极端行缩放因子取 1,
+        # 结果逐位不变. 非有限输入不走此路, 仍按旧行为传播.
+        scale = np.abs(x.data).max(axis=-1, keepdims=True) \
+            if x.data.size else np.zeros(x.data.shape[:-1] + (1,))
+        if np.all(np.isfinite(scale)) and scale.size \
+                and float(scale.max()) > 1e140:
+            extreme = scale > 1e140
+            row_scale = np.where(extreme, scale, 1.0)
+            # eps/s^2 在 s 极大时下溢为 0, 常量行 var=0 会让
+            # 0 * inf 变 NaN; 给它一个远小于任何非零 var
+            # (相异 float64 的相对差至少约 1e-16, var 至少
+            # 约 1e-32) 的下限, 前向不受影响, 且 (var+eps)
+            # 的 -0.5 次幂反向也不会溢出.
+            eps_scaled = np.where(
+                extreme,
+                np.maximum((1e-5 / row_scale) / row_scale, 1e-200),
+                1e-5)
+            # 融合缩放而非 x * (1/s): 后者会给常数 1/s 算一份
+            # 无用梯度 g * x, 常量极端行下 g 约 1e100、x 约
+            # 1e308, 直接溢出刷 RuntimeWarning.
+            xs = Tensor(x.data / row_scale, (x,),
+                        lambda g: x._acc(g / row_scale))
+            xc = xs - xs.mean(axis=-1, keepdims=True)
+            var = (xc * xc).mean(axis=-1, keepdims=True)
+            norm = xc * ((var + eps_scaled) ** -0.5)
+            # 常量极端行: eps 下限使反向的 1/sqrt(eps) 因子
+            # 被低估 (真梯度为 (I - 1/d)/sqrt(eps), 与行量级
+            # 无关), 用一个前向为 0 的修正节点补回差额.
+            const = extreme & (var.data == 0.0)
+            if np.any(const):
+                coeff = np.where(
+                    const,
+                    1e-5 ** -0.5
+                    - 1.0 / (row_scale * np.sqrt(eps_scaled)),
+                    0.0)
+
+                def bw(g, coeff=coeff):
+                    x._acc(coeff * (g - g.mean(axis=-1, keepdims=True)))
+                norm = norm + Tensor(np.zeros_like(x.data), (x,), bw)
+            return norm * self.g + self.b
         xc = x - x.mean(axis=-1, keepdims=True)
         var = (xc * xc).mean(axis=-1, keepdims=True)
         return xc * ((var + 1e-5) ** -0.5) * self.g + self.b
