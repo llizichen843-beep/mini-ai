@@ -103,7 +103,11 @@ class Tensor:
     # ---- 非线性 ----
     def relu(self):
         m = self.data > 0
-        return Tensor(self.data * m, (self,), lambda g: self._acc(g * m))
+        # 用 maximum 而非 data * m: -Inf * 0 = NaN 会把本应钳到
+        # 0 的 -Inf 变成 NaN 静默毒化下游 (还刷 RuntimeWarning);
+        # maximum 对 -Inf 给 0、对 NaN 仍给 NaN, 有限值不变.
+        return Tensor(np.maximum(self.data, 0.0), (self,),
+                      lambda g: self._acc(g * m))
 
     def tanh(self):
         t = np.tanh(self.data)

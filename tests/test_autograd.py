@@ -108,6 +108,18 @@ class TestTensorOps(unittest.TestCase):
         np.testing.assert_allclose(s.data, [[0.5, 0.5]])
         self.assertTrue(np.all(np.isfinite(Tensor(np.array([500.0])).tanh().data)))
 
+    def test_relu_neg_inf_clamps_to_zero(self):
+        # 旧实现 data * (data > 0): -Inf * 0 = NaN, 本应钳到 0
+        # 的 -Inf 变 NaN 静默毒化下游, 还刷 RuntimeWarning
+        x = param(np.array([-np.inf, -1.0, 0.0, 2.0, np.inf, np.nan]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            y = x.relu()
+            y.sum().backward()
+        np.testing.assert_allclose(y.data[:5], [0.0, 0.0, 0.0, 2.0, np.inf])
+        self.assertTrue(np.isnan(y.data[5]))  # NaN 仍透传, 不被吞掉
+        np.testing.assert_allclose(x.grad, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0])
+
     def test_softmax_rejects_nonfinite_slice_max(self):
         # 旧实现对 NaN/+Inf/全 -Inf 切片静默给出整行 NaN 与 NaN 梯度
         for bad in (np.nan, np.inf):
