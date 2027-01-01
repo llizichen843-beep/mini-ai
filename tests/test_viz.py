@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import warnings
 import xml.etree.ElementTree as ET
 from unittest import mock
 
@@ -90,6 +91,36 @@ class TestDecisionBoundary(unittest.TestCase):
                                   np.array([[np.nan, 0.0]]), np.array([0]))
         with self.assertRaises(ValueError):  # resolution 越界
             decision_boundary_svg(self.predict, self.X, self.y, resolution=1)
+
+
+class TestExtremeFinite(unittest.TestCase):
+    def test_extreme_finite_values_do_not_overflow_to_nan(self):
+        # 有限极端值作差溢出为 inf, 曾让坐标/刻度静默变 nan、
+        # 决策边界把 NaN 网格喂给 predict
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            svg = line_chart_svg([-1e308, 0.0, 1e308])
+            ref = line_chart_svg([-1.0, 0.0, 1.0])
+            const = line_chart_svg([1.7e308, 1.7e308])
+            seen = []
+
+            def predict(P):
+                seen.append(P.copy())
+                return (P[:, 0] > 0).astype(int)
+
+            boundary = decision_boundary_svg(
+                predict, np.array([[-1e308, -1e308], [1e308, 1e308]]),
+                np.array([0, 1]), resolution=4)
+        for out in (svg, const, boundary):
+            parse(out)
+            self.assertNotIn("nan", out)
+            self.assertNotIn("inf", out)
+        # 极端跨度与单位跨度的折线坐标应一致 (相对位置相同)
+        pts = lambda s: parse(s).find(f"{NS}polyline").get("points")
+        self.assertEqual(pts(svg), pts(ref))
+        # 常量极大值仍居中 (绘图区纵向中心 196), 而非贴边
+        self.assertEqual(pts(const), "56,196 624,196")
+        self.assertTrue(np.all(np.isfinite(seen[0])))
 
 
 class TestHtmlAndDemo(unittest.TestCase):
