@@ -190,6 +190,38 @@ class TestLayers(unittest.TestCase):
         with self.assertRaises(ValueError):
             ln(param(np.ones((2, 5))))
 
+    def test_layernorm_extreme_finite_rows(self):
+        # 有限极端行旧实现 var/mean 溢出: [1e200,-1e200,0] 静默
+        # 变全 0, 常量行 [1.7e308]*3 变 NaN (含梯度), 还刷
+        # RuntimeWarning. 缩放后应与单位量级同形状的结果一致
+        # (eps 相对 var 可忽略), 梯度按 1/量级缩放; 常量行
+        # 前向为 0, 梯度为 (I - 1/d)/sqrt(eps) 作用于上游.
+        ln = LayerNorm(3)
+        w = np.array([1.0, 2.0, 3.0])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            x = param(np.array([[1e200, -1e200, 0.0]]))
+            out = ln(x)
+            (out * w).sum().backward()
+            np.testing.assert_allclose(
+                out.data, [[np.sqrt(1.5), -np.sqrt(1.5), 0.0]],
+                rtol=1e-12, atol=0)
+            ref = param(np.array([[1.0, -1.0, 0.0]]))
+            (ln(ref) * w).sum().backward()
+            np.testing.assert_allclose(x.grad, ref.grad / 1e200,
+                                       rtol=1e-4, atol=0)
+            x = param(np.array([[1.7e308, 1.7e308, 1.7e308]]))
+            out = ln(x)
+            (out * w).sum().backward()
+            np.testing.assert_array_equal(out.data, np.zeros((1, 3)))
+            np.testing.assert_allclose(
+                x.grad, [1e-5 ** -0.5 * (w - w.mean())], rtol=1e-12)
+            # 混合批次里非极端行结果逐位不变
+            mixed = ln(param(np.array([[1.0, 2.0, 3.0],
+                                        [1e200, -1e200, 0.0]]))).data
+            alone = ln(param(np.array([[1.0, 2.0, 3.0]]))).data
+            np.testing.assert_array_equal(mixed[0], alone[0])
+
 
 if __name__ == "__main__":
     unittest.main()
