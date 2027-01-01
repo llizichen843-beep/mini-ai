@@ -72,7 +72,14 @@ def ascii_map(predict, X, y, w=60, h=24):
     X, y = np.asarray(X, dtype=np.float64), np.asarray(y)
     if X.ndim != 2 or X.shape[1] != 2 or len(X) == 0 or len(y) != len(X):
         raise ValueError(f"X 必须是 (N,2) 且与 y 等长非空, 实际 {X.shape} 与 {y.shape}")
-    if w < 1 or h < 1:
+    if not np.all(np.isfinite(X)):
+        raise ValueError("X 不能包含 NaN 或无穷大")
+    if (
+        isinstance(w, bool) or isinstance(h, bool)
+        or not isinstance(w, (int, np.integer))
+        or not isinstance(h, (int, np.integer))
+        or w < 1 or h < 1
+    ):
         raise ValueError(f"w 与 h 必须是正整数, 实际 {w!r}/{h!r}")
     sym = "·o+x*#"
     lo, hi = X.min(0) - 0.1, X.max(0) + 0.1
@@ -82,18 +89,32 @@ def ascii_map(predict, X, y, w=60, h=24):
     for (px, py), c in zip(X, y):
         i = int((hi[1] - py) / (hi[1] - lo[1]) * (h - 1))
         j = int((px - lo[0]) / (hi[0] - lo[0]) * (w - 1))
-        # 多位数标签会撑破画布宽度: 只用单个字符表示样本点
-        canvas[i][j] = str(c) if 0 <= c <= 9 else sym[int(c) % len(sym)]
+        # 多位数/浮点标签 (如 10、1.5、2.0) 会撑破画布宽度:
+        # 只用单个字符表示样本点, 整数值浮点标签显示其整数位
+        try:
+            ci = int(c)
+            exact = ci == c
+        except (TypeError, ValueError, OverflowError):
+            ci, exact = 0, False
+        canvas[i][j] = str(ci) if exact and 0 <= ci <= 9 else sym[ci % len(sym)]
     return "\n".join("".join(r) for r in canvas)
 
 
 def sparkline(vals):
-    vals = list(vals)
+    try:
+        vals = [float(v) for v in vals]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"sparkline 只能处理有限数, 实际 {vals!r}") from exc
     if not vals:
         return ""
     if not np.all(np.isfinite(vals)):
         raise ValueError("sparkline 不能处理 NaN 或无穷大")
     bars = "▁▂▃▄▅▆▇█"
+    # 极端有限值直接作差会溢出: hi-lo 如 1e308-(-1e308) 为 inf,
+    # 比例随之变 NaN 报错. 先按最大绝对值缩放, 比例不变.
+    scale = max(abs(v) for v in vals)
+    if scale > 1e150:
+        vals = [v / scale for v in vals]
     lo, hi = min(vals), max(vals)
     if hi == lo:
         return bars[0] * len(vals)

@@ -87,6 +87,30 @@ class TestViz(unittest.TestCase):
             ascii_map(lambda X: np.zeros(len(X), dtype=int),
                       np.empty((0, 2)), np.array([], dtype=int))
 
+    def test_sparkline_extreme_finite_values(self):
+        # hi-lo 直接作差溢出为 inf 时比例变 NaN, 曾抛 ValueError
+        self.assertEqual(sparkline([-1e308, 0.0, 1e308]), "▁▅█")
+        self.assertEqual(sparkline([1e308, -1e308]), "█▁")
+
+    def test_sparkline_rejects_non_numeric(self):
+        with self.assertRaises(ValueError):
+            sparkline(["a", "b"])
+
+    def test_ascii_map_float_labels_keep_width(self):
+        rows = ascii_map(lambda X: np.zeros(len(X), dtype=int),
+                         np.array([[0.0, 0.0], [1.0, 1.0]]),
+                         np.array([1.5, 2.0]), w=5, h=3).split("\n")
+        self.assertEqual([len(r) for r in rows], [5, 5, 5])
+        self.assertIn("2", "".join(rows))  # 整数值浮点标签显示整数位
+
+    def test_ascii_map_rejects_non_finite_and_bad_size(self):
+        predict = lambda X: np.zeros(len(X), dtype=int)  # noqa: E731
+        with self.assertRaises(ValueError):
+            ascii_map(predict, np.array([[0.0, np.nan]]), np.array([0]))
+        for kw in ({"w": 2.5}, {"h": True}, {"w": 0}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                ascii_map(predict, np.array([[0.0, 0.0]]), np.array([0]), **kw)
+
 
 if __name__ == "__main__":
     unittest.main()
