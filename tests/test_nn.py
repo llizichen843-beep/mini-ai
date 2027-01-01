@@ -77,6 +77,55 @@ class TestAdam(unittest.TestCase):
         np.testing.assert_allclose(p.data, [1.0])
         self.assertEqual(opt.t, 0)
 
+    def test_huge_finite_grad_does_not_overflow_state(self):
+        # 旧实现直接平方: g=1e200 时 v 溢出为 inf, 更新静默
+        # 变 0 (Adam 本应走约一个 lr), 且 inf 状态让之后每
+        # 一步都报状态损坏. 缩放单位后应与单位梯度等价.
+        import os
+        import tempfile
+
+        from miniai.checkpoint import load_checkpoint, save_checkpoint
+
+        p = param(np.zeros(2))
+        opt = Adam([p], lr=0.1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            p.grad = np.array([1e200, -1e200])
+            opt.step()
+            p.grad = np.array([1e200, -1e200])
+            opt.step()
+            p.grad = np.array([1.0, -1.0])  # 回到常规量级不报错
+            opt.step()
+        ref = param(np.zeros(2))
+        ropt_ref = Adam([ref], lr=0.1, eps=1e-68)  # eps 随单位缩放
+        for gval in (1.0, 1.0, 1e-200):  # 同轨迹的单位量级版本
+            ref.grad = np.array([gval, -gval])
+            ropt_ref.step()
+        np.testing.assert_allclose(p.data, ref.data, rtol=1e-12)
+        self.assertTrue(np.all(np.isfinite(opt.m[0])))
+        self.assertTrue(np.all(np.isfinite(opt.v[0])))
+        # checkpoint 必须带上 scale: 恢复后继续与不间断一致
+        model = MLP([2, 3], seed=0)
+        mopt = Adam(model.params, lr=0.1)
+        for q in model.params:
+            q.grad = np.full(q.data.shape, 1e200)
+        mopt.step()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ckpt.npz")
+            save_checkpoint(model, path, optimizer=mopt)
+            resumed = MLP([2, 3], seed=99)
+            ropt = Adam(resumed.params, lr=0.1)
+            load_checkpoint(path, model=resumed, optimizer=ropt)
+        self.assertEqual(ropt.scale, mopt.scale)
+        for q in model.params:
+            q.grad = np.ones(q.data.shape)
+        for q in resumed.params:
+            q.grad = np.ones(q.data.shape)
+        mopt.step()
+        ropt.step()
+        for a, b in zip(model.params, resumed.params):
+            np.testing.assert_array_equal(a.data, b.data)
+
     def test_minimizes_quadratic(self):
         p = param(np.array([3.0]))
         opt = Adam([p], lr=0.1)

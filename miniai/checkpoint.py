@@ -11,7 +11,9 @@ CartPole 是物理仿真（无可学习权重）、kmeans 是函数而非模型�
   ``p.<参数名>`` 每参数一个 float64 数组。
 - version 2（save_checkpoint 写出）：权重之外再含训练续训状态——
   Adam 的 m / v（``o.m.<参数名>`` / ``o.v.<参数名>`` 数组）与
-  t、lr / b1 / b2 / eps，GPT 词表映射（token 列表，顺序即 id），
+  t、lr / b1 / b2 / eps（极端大梯度下 m / v 存的是缩放单位的
+  值，此时另含逐参数 scales；常规量级无此字段、与旧格式一致），
+  GPT 词表映射（token 列表，顺序即 id），
   训练步数 step，以及 NumPy Generator 的随机数状态。任一项可为
   null（保存时未提供），但加载时若调用方要求恢复某项而文件里
   没有，会明确抛 CheckpointError，绝不假装恢复成功。
@@ -447,6 +449,28 @@ def _check_adam_arrays(names, m_arrays, v_arrays, shapes, t):
                 f"Adam t=0 但 m/v[{name}] 非零，状态自相矛盾，拒绝")
 
 
+def _check_adam_scales(scales, count, t):
+    """校验逐参数梯度单位缩放：与 params 等长、有限且 >= 1。
+
+    scale 只在 step 遇到极端大梯度时才放大（见 Adam.step），
+    故 t=0 时必须全为 1；旧 checkpoint 没有该字段，按全 1 处理。
+    """
+    if not isinstance(scales, list) or len(scales) != count:
+        raise CheckpointError(
+            f"Adam scales 应为与 params 等长（{count}）的列表，"
+            f"实际 {scales!r}")
+    for s in scales:
+        if isinstance(s, bool) \
+                or not isinstance(s, (int, float)) \
+                or not math.isfinite(s) or s < 1:
+            raise CheckpointError(
+                f"Adam scale 应为 >= 1 的有限数，实际 {s!r}")
+        if t == 0 and s != 1:
+            raise CheckpointError(
+                "Adam t=0 但 scale 非 1，状态自相矛盾，拒绝")
+    return [float(s) for s in scales]
+
+
 def _jsonable(value):
     if isinstance(value, dict):
         return {str(k): _jsonable(v) for k, v in value.items()}
@@ -526,6 +550,14 @@ def save_checkpoint(model, path, optimizer=None, vocab=None, step=None,
                     for name, arr in zip(names, optimizer.v)}
         _check_adam_arrays(names, m_arrays, v_arrays,
                            {n: named[n].data.shape for n in names}, t)
+        raw_scales = getattr(optimizer, "scale", None)
+        if not isinstance(raw_scales, (list, tuple)):
+            raise CheckpointError(
+                f"Adam scale 应为与参数等长的列表，实际 {raw_scales!r}")
+        # JSON 往返后校验，确保写出的值一定能原样读回
+        scales = _check_adam_scales(
+            json.loads(json.dumps(_jsonable(list(raw_scales)))),
+            len(names), t)
         for name in names:
             arrays[_OPT_M_PREFIX + name] = m_arrays[name]
             arrays[_OPT_V_PREFIX + name] = v_arrays[name]
@@ -533,6 +565,11 @@ def save_checkpoint(model, path, optimizer=None, vocab=None, step=None,
             "type": "Adam", "lr": float(optimizer.lr),
             "b1": float(optimizer.b1), "b2": float(optimizer.b2),
             "eps": float(optimizer.eps), "t": t, "params": names}
+        if any(s != 1.0 for s in scales):
+            # m/v 是缩放单位下的值，scale 必须随文件走，否则
+            # 恢复后后续梯度会按错误单位累积；全 1 时不写该
+            # 字段，常规 checkpoint 与旧格式完全一致
+            optimizer_meta["scales"] = scales
 
     vocab_meta = None
     if vocab is not None:
@@ -691,8 +728,10 @@ def _validate_checkpoint_meta(meta, manifest, opt_arrays):
                 "checkpoint 元数据 optimizer 为 null 却含 m/v 数组，"
                 "文件已损坏")
     else:
-        if not isinstance(optimizer, dict) or set(optimizer) != {
-                "type", "lr", "b1", "b2", "eps", "t", "params"}:
+        if not isinstance(optimizer, dict) or set(optimizer) not in (
+                {"type", "lr", "b1", "b2", "eps", "t", "params"},
+                {"type", "lr", "b1", "b2", "eps", "t", "params",
+                 "scales"}):
             raise CheckpointError(
                 f"checkpoint optimizer 元数据格式错误: {optimizer!r}")
         if optimizer["type"] != "Adam":
@@ -716,6 +755,9 @@ def _validate_checkpoint_meta(meta, manifest, opt_arrays):
         _check_adam_arrays(
             names, opt_arrays["m"], opt_arrays["v"],
             {n: manifest[n]["shape"] for n in names}, optimizer["t"])
+        if "scales" in optimizer:
+            _check_adam_scales(optimizer["scales"], len(names),
+                               optimizer["t"])
 
     vocab = meta["vocab"]
     if vocab is not None:
@@ -899,6 +941,12 @@ def load_checkpoint(path, model=None, optimizer=None, rng=None, vocab=None):
                        for name in optimizer_names]
         optimizer.v = [opt_arrays["v"][name].copy()
                        for name in optimizer_names]
+        file_scales = dict(zip(
+            file_optimizer["params"],
+            file_optimizer.get(
+                "scales", [1.0] * len(file_optimizer["params"]))))
+        optimizer.scale = [float(file_scales[name])
+                           for name in optimizer_names]
         optimizer.t = file_optimizer["t"]
         optimizer.lr = float(file_optimizer["lr"])
         optimizer.b1 = float(file_optimizer["b1"])
